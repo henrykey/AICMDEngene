@@ -72,3 +72,11 @@ data/*
 
 # Generated local CodeGraph tooling state
 .codegraph/
+
+# Local AI assistant and editor configuration
+/.claude/CLAUDE.md
+/.claude/settings.json
+/.codex/config.toml
+/.cursor/mcp.json
+/.gemini/settings.json
+/.kiro/settings/mcp.json
