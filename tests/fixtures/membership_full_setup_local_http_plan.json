@@ -1,0 +1,321 @@
+{
+  "type": "plan_ready",
+  "confidence": 0.95,
+  "plan": [
+    {
+      "step": 1,
+      "description": "创建模拟部门「G6验收部门_9819d883」，类型为DEPARTMENT，父组织ID为2",
+      "command": "POST /v2/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "body": {
+          "name": "G6验收部门_9819d883",
+          "type": "DEPARTMENT",
+          "parentId": 2
+        }
+      }
+    },
+    {
+      "step": 2,
+      "description": "在新部门下创建岗位角色「G6验收岗位_9819d883」，编制1，启用",
+      "command": "POST /v2/roles",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "body": {
+          "org_id": "$.steps[0].response.body.id",
+          "name": "G6验收岗位_9819d883",
+          "is_position": true,
+          "headcount": 1,
+          "active": true
+        }
+      }
+    },
+    {
+      "step": 3,
+      "description": "创建普通模拟员工 g6_emp_9819d883",
+      "command": "POST /v2/members",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "body": {
+          "username": "g6_emp_9819d883",
+          "email": "g6_emp_9819d883@example.invalid",
+          "fullName": "G6模拟员工_9819d883",
+          "isVirtual": false
+        }
+      }
+    },
+    {
+      "step": 4,
+      "description": "将新部门设为该员工的主部门",
+      "command": "POST /v2/members/{id}/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[2].response.body.id"
+        },
+        "body": {
+          "org_id": "$.steps[0].response.body.id",
+          "relation_type": "primary"
+        }
+      }
+    },
+    {
+      "step": 5,
+      "description": "在新部门下给该员工分配刚创建的岗位角色",
+      "command": "POST /v2/members/{id}/roles",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[2].response.body.id"
+        },
+        "body": {
+          "role_id": "$.steps[1].response.body.id",
+          "org_id": "$.steps[0].response.body.id"
+        }
+      }
+    },
+    {
+      "step": 6,
+      "description": "按编码 member.read 精确定位当前租户现有资源",
+      "command": "GET /v2/resources",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "system_code": "member.read"
+        }
+      }
+    },
+    {
+      "step": 7,
+      "description": "为该员工新增 member.read 允许授权，rwx_mask=1",
+      "command": "POST /v2/permissions",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "body": {
+          "subject_type": "member",
+          "subject_id": "$.steps[2].response.body.id",
+          "resource_id": "$.steps[5].response.data[?(@.system_code == 'member.read')].id",
+          "grant_type": "allow",
+          "rwx_mask": 1
+        }
+      }
+    },
+    {
+      "step": 8,
+      "description": "核验新部门详情",
+      "command": "GET /v2/orgs/{id}",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.body.id"
+        }
+      }
+    },
+    {
+      "step": 9,
+      "description": "核验岗位角色编制与状态",
+      "command": "GET /v2/roles",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "org_id": "$.steps[0].response.body.id"
+        }
+      }
+    },
+    {
+      "step": 10,
+      "description": "核验成员信息",
+      "command": "GET /v2/members",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "keyword": "g6_emp_9819d883"
+        }
+      }
+    },
+    {
+      "step": 11,
+      "description": "核验成员部门归属",
+      "command": "GET /v2/members/{id}/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[2].response.body.id"
+        },
+        "query": {
+          "active": true
+        }
+      }
+    },
+    {
+      "step": 12,
+      "description": "核验成员角色分配",
+      "command": "GET /v2/members/{id}/roles",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[2].response.body.id"
+        }
+      }
+    },
+    {
+      "step": 13,
+      "description": "核验 member.read 实际鉴权",
+      "command": "POST /v2/authz/check",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "body": {
+          "resource": "member",
+          "action": "read",
+          "on_behalf_of": "$.steps[2].response.body.id"
+        }
+      }
+    }
+  ],
+  "goalReview": {
+    "covered": true,
+    "requirements": [
+      {
+        "verification_kind": "state",
+        "requirement": "在现有组织2下创建模拟部门「G6验收部门_9819d883」，类型为DEPARTMENT",
+        "steps": [
+          1,
+          8
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "在新部门下创建岗位角色「G6验收岗位_9819d883」，is_position=true，headcount=1，active=true",
+        "steps": [
+          2,
+          9
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "创建普通模拟员工 g6_emp_9819d883，邮箱 g6_emp_9819d883@example.invalid，姓名「G6模拟员工_9819d883」，isVirtual=false，不设置或展示密码",
+        "steps": [
+          3,
+          10
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "将新部门设为该员工的主部门",
+        "steps": [
+          4,
+          11
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "在新部门下给该员工分配刚创建的岗位角色",
+        "steps": [
+          5,
+          12
+        ]
+      },
+      {
+        "verification_kind": "query",
+        "requirement": "按编码 member.read 精确定位当前租户现有资源",
+        "steps": [
+          6
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "为该员工新增 member.read 允许授权，rwx_mask=1",
+        "steps": [
+          7,
+          13
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "不创建资源，不增加其他资源授权，不改变任何既有成员、组织、角色或授权",
+        "steps": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13
+        ]
+      },
+      {
+        "verification_kind": "query",
+        "requirement": "核验部门、岗位编制/状态、成员、部门归属、角色分配及明确 resource=member/action=read 的实际鉴权",
+        "steps": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "org_id 不能作为权限隔离边界",
+        "steps": [
+          13
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "仅生成完整待确认方案，禁止确认执行，禁止现在创建或修改任何业务记录",
+        "steps": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13
+        ]
+      }
+    ],
+    "missing_requirements": [],
+    "unrequested_steps": [],
+    "question": null
+  }
+}

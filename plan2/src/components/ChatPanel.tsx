@@ -1,16 +1,12 @@
-import { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { api } from '../lib/api';
-import { useTask, PlanResponse } from '../contexts/TaskContext';
+import { taskActionError } from '../lib/taskFeedback';
+import { useTask, PlanResponse, getAssistantContent } from '../contexts/TaskContext';
 import ReactMarkdown from 'react-markdown';
 import MermaidBlock from './MermaidBlock';
 
 type PlanningMode = 'auto' | 'cmdengine' | 'mcp';
 type RetrievalBackend = 'auto' | 'docintel';
-
-function getAssistantContent(data: PlanResponse): string | undefined {
-    const directContent = data.directResult?.content || data.direct_result?.content;
-    return directContent || data.assistantMessage || data.assistant_message || data.question || data.userPlan?.summary || data.user_plan?.summary;
-}
 
 function normalizeToolTextAsMarkdown(content: string): string {
     return content
@@ -34,13 +30,22 @@ const ChatPanel: React.FC = () => {
         planningMode,
         setPlanningMode,
         retrievalBackend,
-        setRetrievalBackend
+        setRetrievalBackend,
+        taskViewVersion, isCurrentTaskView, isRestoringTask, taskReadError, startNewTask
     } = useTask();
+    const taskBusy = isRestoringTask || !!taskReadError || currentPlanResponse?.autoContinue || ['created', 'running', 'cancelling', 'recovering', 'planning', 'verifying'].includes(currentPlanResponse?.taskState || '');
     const [goal, setGoal] = useState('');
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState('');
     const [isComposing, setIsComposing] = useState(false);
+    const pendingRequest = useRef<{ key: string; id: string } | null>(null);
     const messagesEndRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        pendingRequest.current = null; setIsLoading(false); setError(''); setGoal('');
+    }, [taskViewVersion]);
+
+    useEffect(() => { setLastQuestion(currentPlanResponse?.question || null); }, [currentPlanResponse?.question]);
 
     // Auto-scroll to latest message
     useEffect(() => {
@@ -48,8 +53,9 @@ const ChatPanel: React.FC = () => {
     }, [conversationHistory]);
 
     const handlePlanTask = async () => {
-        if (!goal.trim()) return;
+        if (!goal.trim() || taskBusy) return;
 
+        const version = taskViewVersion;
         setIsLoading(true);
         setError('');
 
@@ -64,27 +70,18 @@ const ChatPanel: React.FC = () => {
             // 立即清除输入框
             setGoal('');
 
-            const contextualHistory = [...newHistory];
-
-            if (currentPlanResponse?.plan?.length) {
-                const activeTaskSummary =
-                    currentPlanResponse.assistantMessage ||
-                    currentPlanResponse.assistant_message ||
-                    currentPlanResponse.userPlan?.summary ||
-                    currentPlanResponse.user_plan?.summary ||
-                    'An active task has already been planned.';
-
-                contextualHistory.push({
-                    role: 'assistant' as const,
-                    content:
-                        `[Task Context] There is an active planned task that has not necessarily been executed yet. ` +
-                        `Previous plan summary: ${activeTaskSummary}`
-                });
+            const continuing = currentPlanResponse?.taskId &&
+                ['waiting_user', 'awaiting_confirmation', 'failed', 'partial', 'needs_review', 'awaiting_verification'].includes(currentPlanResponse.taskState || '');
+            const requestKey = JSON.stringify([goal, continuing ? currentPlanResponse.taskId : null,
+                continuing ? currentPlanResponse.taskRevision : null]);
+            if (pendingRequest.current?.key !== requestKey) {
+                pendingRequest.current = { key: requestKey, id: Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('') };
             }
-
             const payload: any = {
                 goal,
-                conversationHistory: contextualHistory.length > 0 ? contextualHistory : undefined
+                requestId: pendingRequest.current.id,
+                ...(continuing ? { taskId: currentPlanResponse.taskId,
+                    taskRevision: currentPlanResponse.taskRevision } : {})
             };
 
             payload.context = {
@@ -101,7 +98,9 @@ const ChatPanel: React.FC = () => {
             setConversationHistory(historyWithLoading);
 
             const res = await api.post<PlanResponse>('/tasks/', payload);
+            if (!isCurrentTaskView(version)) return;
             const data = res.data;
+            pendingRequest.current = null;
 
             // 移除加载占位符，添加实际响应
             const finalHistory = [
@@ -123,19 +122,21 @@ const ChatPanel: React.FC = () => {
             setConversationHistory(finalHistory);
             setCurrentPlanResponse(data);
         } catch (err: any) {
-            // 移除加载占位符，保留用户消息
+            if (!isCurrentTaskView(version)) return;
+            // 恢复此前的历史和可编辑草稿，重试沿用当前请求标识。
+            setGoal(goal);
             setConversationHistory(
                 conversationHistory.filter((msg) => msg.content !== '__LOADING__')
             );
-            setError(err.response?.data?.error_message || err.message || 'Failed to plan task');
+            setError(taskActionError(err, '暂时无法规划任务，请稍后重试。'));
         } finally {
-            setIsLoading(false);
+            if (isCurrentTaskView(version)) setIsLoading(false);
         }
     };
 
     const handleClearConversation = () => {
-        setConversationHistory([]);
-        setLastQuestion(null);
+        pendingRequest.current = null;
+        startNewTask();
         setGoal('');
         setError('');
     };
@@ -230,7 +231,7 @@ const ChatPanel: React.FC = () => {
                     onCompositionStart={() => setIsComposing(true)}
                     onCompositionEnd={() => setIsComposing(false)}
                     onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !isComposing && !isLoading) {
+                        if (e.key === 'Enter' && !isComposing && !isLoading && !taskBusy) {
                             e.preventDefault();
                             handlePlanTask();
                         }
@@ -241,7 +242,7 @@ const ChatPanel: React.FC = () => {
                 />
                 <button
                     onClick={handlePlanTask}
-                    disabled={isLoading || !goal.trim()}
+                    disabled={isLoading || taskBusy || !goal.trim()}
                     className="px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white text-sm rounded-lg font-medium disabled:opacity-50 disabled:cursor-not-allowed transition"
                 >
                     {isLoading ? 'Planning...' : 'Plan'}
@@ -249,6 +250,7 @@ const ChatPanel: React.FC = () => {
                 {conversationHistory.length > 0 && (
                     <button
                         onClick={handleClearConversation}
+                        disabled={isLoading}
                         className="px-4 py-3 bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm rounded-lg font-medium transition"
                     >
                         Clear

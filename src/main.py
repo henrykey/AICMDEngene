@@ -3,7 +3,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from src.core.config import settings, setup_logging
-from src.routers import tasks, command_sets, executions, auth, llm, mcp, design, command_index
+from src.routers import system_commands, tasks, command_sets, executions, auth, llm, mcp, design, command_index
 from src.routers import mcp_ws  # MCP WebSocket router
 from src.llm.provider_manager import LLMProviderManager
 from src.llm.config_loader import LLMConfigLoader
@@ -18,6 +18,7 @@ from src.mcp_servers.form_mcp import FORM_MCP
 from src.mcp_servers.model_capabilities_mcp import ModelCapabilitiesMCPServer
 from src.mcp_servers.document_export_mcp import DocumentExportMCPServer
 from src.services.command_retriever import CommandRetriever
+from src.services.system_command_library import SystemCommandLibrary
 from src.services.direct_mcp_executor import DirectMCPExecutor
 from src.services.docintel_client import DocIntelClient
 from src.services.docintel_command_sync import DocIntelCommandSyncService
@@ -198,9 +199,6 @@ async def startup_db_client():
                         try:
                             synced_commands = await app.docintel_command_sync.rebuild_from_mongo()
                             logger.info("Synced %s Mongo commands to DocIntel command corpus", synced_commands)
-                            if hasattr(app, "mcp_registry"):
-                                synced_mcp = await app.docintel_command_sync.sync_mcp_tools(app.mcp_registry)
-                                logger.info("Synced %s MCP tools to DocIntel command corpus", synced_mcp)
                         except Exception as sync_error:
                             logger.warning("DocIntel startup sync failed: %s", sync_error)
                     elif settings.docintel_sync_enabled:
@@ -209,8 +207,10 @@ async def startup_db_client():
                     logger.error("Failed to initialize DocIntel client: %s", e)
 
             try:
+                app.system_command_library = SystemCommandLibrary(app.mongodb, getattr(app, 'docintel_command_sync', None), getattr(app, 'mcp_registry', None))
                 app.command_retriever = CommandRetriever(
                     docintel_client=docintel_client,
+                    system_library=app.system_command_library,
                     retrieval_top_k=settings.command_retrieval_top_k,
                     prompt_top_k=settings.command_prompt_top_k,
                     remote_min_results=settings.docintel_remote_min_results,
@@ -246,6 +246,7 @@ async def shutdown_db_client():
 
 app.include_router(auth.router, prefix="/v1/auth", tags=["Auth"])
 app.include_router(tasks.router, prefix="/v1/tasks", tags=["Tasks"])
+app.include_router(system_commands.router, prefix="/v1/command-sets", tags=["System Commands"])
 app.include_router(command_sets.router, prefix="/v1/command-sets", tags=["Command Sets"])
 app.include_router(command_index.router, prefix="/v1/command-index", tags=["Command Index"])
 app.include_router(executions.router, prefix="/v1/executions", tags=["Executions"])

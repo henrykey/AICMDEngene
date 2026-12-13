@@ -83,7 +83,7 @@ class MCPRegistry:
         mcp = self.get_mcp(mcp_name)
         if not mcp:
             error_msg = f"MCP '{mcp_name}' not found in registry"
-            logger.error(error_msg)
+            logger.error("Unknown MCP requested")
             return ToolResult.error(error_msg, error_code="MCP_NOT_FOUND")
 
         # Validate LLM provider if specified

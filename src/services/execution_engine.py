@@ -1,7 +1,9 @@
 import logging
 import asyncio
-import json
 import re
+import httpx
+from uuid import uuid4
+from fastapi import HTTPException
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -19,7 +21,11 @@ from src.models.execution import (
     RollbackRequest,
     RollbackResponse
 )
-from src.services.execution_repository import ExecutionRepository
+from src.services.execution_replanning import repair_snapshot, read_only_command
+from src.services.execution_repository import ExecutionRepository, ExecutionRunLost, ExecutionCancelled
+from src.services.task_lifecycle import TaskLifecycle, MEMBERSHIP_CHAT_TIMEOUT_SECONDS
+from src.services.membership_contracts import MembershipToolFailure, membership_failure
+from src.services.membership_outcomes import CREATE_EFFECT_KINDS, MembershipOutcomeVerifier, describe_effect, describe_mcp_effect, evaluate_goal_requirements, link_readback_evidence, positive_id
 from src.services.http_client import HTTPClient
 from src.services.membership_client import MembershipClient
 from src.core.config import settings
@@ -118,7 +124,7 @@ class BilingualMessages:
 class ExecutionEngine:
     """执行引擎 - 负责执行计划并管理步骤"""
 
-    def __init__(self, db: AsyncIOMotorDatabase, mcp_registry: Optional[MCPRegistry] = None):
+    def __init__(self, db: AsyncIOMotorDatabase, mcp_registry: Optional[MCPRegistry] = None, planning_engine=None):
         """
         初始化执行引擎
 
@@ -127,7 +133,9 @@ class ExecutionEngine:
             mcp_registry: MCP registry for executing MCP commands (optional)
         """
         self.db = db
+        self.planning_engine = planning_engine
         self.repository = ExecutionRepository(db)
+        self.repository.mcp_registry = mcp_registry
         self.mcp_registry = mcp_registry
 
     def _extract_member_candidates(self, response_data: Any) -> List[Dict[str, Any]]:
@@ -197,6 +205,19 @@ class ExecutionEngine:
         execution: ExecutionRecord,
         steps: List[StepExecution],
     ) -> Optional[RepairHint]:
+        if execution.task_id:
+            if execution.repair_sealed:
+                return None
+            try:
+                repair_snapshot(execution, steps, self.mcp_registry)
+            except HTTPException as error:
+                if execution.status in {ExecutionStatus.FAILED, ExecutionStatus.PARTIAL_FAILED, ExecutionStatus.NEEDS_REVIEW}:
+                    return RepairHint(recoverable=False, category='review_required', summary=error.detail)
+                return None
+            return RepairHint(recoverable=True, category='business_clarification',
+                summary='已完成的步骤会保留；剩余工作需要调整方案或补充资料。',
+                suggestedAction='可在对话中补充成员、部门、角色等业务资料，再确认剩余方案。',
+                coachPrompt='请说明未完成部分应使用哪个成员、部门或角色；系统会处理内部命令。')
         failed_steps = [step for step in steps if step.status == StepStatus.FAILED]
         if not failed_steps:
             return None
@@ -256,7 +277,6 @@ class ExecutionEngine:
 
         # Detect language from original goal
         goal_text = execution.original_goal or ""
-        logger.info(f"[Bilingual] _build_execution_user_summary: original_goal={goal_text[:100] if goal_text else 'EMPTY'}")
         language = _detect_language(goal_text)
         logger.info(f"[Bilingual] detected language: {language} (goal_text len={len(goal_text)})")
 
@@ -270,6 +290,31 @@ class ExecutionEngine:
         if running:
             detail_lines.append(BilingualMessages.get(language, 'detail_running'))
 
+        if execution.status == ExecutionStatus.CANCELLED:
+            return UserExecutionSummary(headline='后续操作已取消', summary='已完成的操作保留，未执行的步骤已停止。',
+                statusLabel='cancelled', detailLines=detail_lines,
+                nextAction='如需撤销已完成的业务操作，请另行明确处理范围。')
+        if execution.status == ExecutionStatus.NEEDS_REVIEW:
+            return UserExecutionSummary(
+                headline="执行结果需要核对" if language == 'zh' else "Execution needs reconciliation",
+                summary="部分操作的结果尚不明确，系统已停止后续执行。" if language == 'zh' else "Some operation outcomes are unknown; execution has stopped.",
+                statusLabel="needs_review", nextAction="核对实际结果后继续；请勿重复提交。" if language == 'zh' else "Reconcile actual results before retrying.",
+                detailLines=detail_lines)
+        if (execution.status == ExecutionStatus.COMPLETED and execution.task_id and execution.verification.get('status') == 'verified'
+                and execution.verification.get('goal', {}).get('status') == 'verified'):
+            requirements = execution.verification['goal'].get('requirements', [])
+            if requirements and all(item.get('status') == 'query_completed' for item in requirements):
+                return UserExecutionSummary(headline='查询已完成', summary='查询已执行，请查看实际返回结果及其适用限制。',
+                    statusLabel='completed', nextAction=None, detailLines=detail_lines)
+            return UserExecutionSummary(
+                headline="结果已核验" if language == 'zh' else "Results verified",
+                summary="已核对已确认计划的实际结果。" if language == 'zh' else "The confirmed plan's results have been checked.",
+                statusLabel="completed", nextAction=None, detailLines=detail_lines)
+        if execution.status == ExecutionStatus.COMPLETED and execution.task_id:
+            return UserExecutionSummary(
+                headline="步骤已执行，目标待核验" if language == 'zh' else "Steps finished; goal verification pending",
+                summary="计划步骤已返回成功，尚需核验实际业务目标。" if language == 'zh' else "Plan steps succeeded; the business goal still needs verification.",
+                statusLabel="awaiting_verification", nextAction=None, detailLines=detail_lines)
         if execution.status == ExecutionStatus.COMPLETED:
             return UserExecutionSummary(
                 headline=BilingualMessages.get(language, 'completed_headline'),
@@ -295,7 +340,12 @@ class ExecutionEngine:
                 headline=BilingualMessages.get(language, 'failed_headline'),
                 summary=self._friendly_execution_error(execution.error_message, language) or BilingualMessages.get(language, 'failed_summary'),
                 statusLabel="failed",
-                nextAction=BilingualMessages.get(language, 'failed_next'),
+                nextAction=(
+                    ("已达到自动重试上限。请核对已完成内容后补充信息或检查权限。" if language == 'zh' else
+                     "Automatic retry limit reached. Review completed work, provide missing information, or check permissions.")
+                    if execution.attempts >= 3 else
+                    ("系统保留了已完成操作，请补充所需信息或检查当前成员权限。" if language == 'zh' else
+                     "Completed work is preserved. Provide missing information or check the current member's permissions.")),
                 detailLines=detail_lines,
                 debugHint=BilingualMessages.get(language, 'failed_debug'),
             )
@@ -313,7 +363,9 @@ class ExecutionEngine:
         self,
         request: ExecutionRequest,
         tenant_id: int,
-        user_id: str
+        user_id: str,
+        *, execution_id: Optional[str] = None, task_id: Optional[str] = None,
+        task_revision: Optional[int] = None, source_execution_id: Optional[str] = None
     ) -> ExecutionResponse:
         """
         执行计划
@@ -337,41 +389,136 @@ class ExecutionEngine:
             global_timeout=request.global_timeout,
             created_by=user_id,
             original_goal=getattr(request, "goal", None),
+            execution_id=execution_id, task_id=task_id, task_revision=task_revision,
+            source_execution_id=source_execution_id,
         )
-        logger.info(f"[Bilingual] Created execution {execution.id} with original_goal: {execution.original_goal[:50] if execution.original_goal else 'EMPTY'}...")
+        return await self._start_execution(execution, request.auth_token)
 
-        # 写入审计日志
-        await self.repository.write_audit_log(
-            tenant_id=tenant_id,
-            category="task_execution",
-            action="plan_started",
-            resource=f"execution:{execution.id}",
-            subject=user_id,
-            payload={
-                "plan_id": plan_id,
-                "total_steps": len(request.plan),
-                "global_timeout": request.global_timeout
-            }
-        )
+    async def _start_execution(self, execution, auth_token, inspection=False, recovery=False):
+        if not recovery and execution.status != ExecutionStatus.QUEUED:
+            return ExecutionResponse(execution_id=execution.id, status=execution.status,
+                total_steps=execution.total_steps, started_at=execution.started_at)
+        run_id = uuid4().hex
+        if not await self.repository.claim_execution(execution, run_id, inspection=inspection):
+            current = await self.repository.get_execution(execution.id, tenant_id=execution.tenant_id,
+                user_id=execution.created_by)
+            return ExecutionResponse(execution_id=current.id, status=current.status,
+                total_steps=current.total_steps, started_at=current.started_at)
+        execution.run_generation += 1
+        cancelling = await TaskLifecycle(self.db).start_run(execution, run_id)
+        if cancelling:
+            await self.repository.request_cancel(execution.id, execution.tenant_id, execution.created_by)
+        logger.info("Started execution %s", execution.id)
+        await self.repository.write_audit_log(tenant_id=execution.tenant_id, category="task_execution",
+            action="run_started", resource=f"execution:{execution.id}", subject=execution.created_by,
+            payload={"attempt": execution.attempts + (0 if inspection else 1), "inspection": inspection})
+        asyncio.create_task(self._execute_plan_async(execution.id, execution.original_plan,
+            execution.tenant_id, auth_token, execution.created_by, execution.global_timeout,
+            run_id=run_id, inspection=inspection))
+        return ExecutionResponse(execution_id=execution.id, status=ExecutionStatus.RUNNING,
+            total_steps=execution.total_steps, started_at=execution.started_at)
 
-        # 异步执行计划（不阻塞响应）
-        asyncio.create_task(
-            self._execute_plan_async(
-                execution_id=execution.id,
-                plan=request.plan,
-                tenant_id=tenant_id,
-                auth_token=request.auth_token,
-                user_id=user_id,
-                global_timeout=request.global_timeout
-            )
-        )
+    def _can_resume(self, execution, steps):
+        if execution.repair_sealed:
+            return False
+        if execution.cancel_requested:
+            return execution.status in {ExecutionStatus.QUEUED, ExecutionStatus.FAILED,
+                ExecutionStatus.PARTIAL_FAILED, ExecutionStatus.TIMEOUT} or (execution.status == ExecutionStatus.RUNNING and
+                execution.lease_until is not None and execution.lease_until <= datetime.utcnow())
+        if execution.status == ExecutionStatus.RUNNING:
+            return execution.lease_until is not None and execution.lease_until <= datetime.utcnow()
+        if execution.status == ExecutionStatus.QUEUED:
+            return execution.attempts < 3
+        if execution.status not in {ExecutionStatus.FAILED, ExecutionStatus.PARTIAL_FAILED,
+                                    ExecutionStatus.TIMEOUT, ExecutionStatus.NEEDS_REVIEW} or execution.attempts >= 3:
+            return False
+        for step in steps:
+            if step.status in {StepStatus.SUCCESS, StepStatus.PENDING, StepStatus.SKIPPED}:
+                continue
+            if not self._is_read_only_command(step.command) and not (
+                step.status == StepStatus.FAILED and step.dispatched is False and step.retryable
+            ):
+                return False
+            if step.status == StepStatus.FAILED and not step.retryable:
+                return False
+        return any(step.status != StepStatus.SUCCESS for step in steps) or not steps
 
-        return ExecutionResponse(
-            execution_id=execution.id,
-            status=ExecutionStatus.RUNNING,
-            total_steps=len(request.plan),
-            started_at=execution.started_at
-        )
+    async def resume_execution(self, execution_id, tenant_id, user_id, auth_token):
+        execution = await self.repository.get_execution(execution_id, tenant_id=tenant_id, user_id=user_id)
+        if not execution:
+            raise HTTPException(404, 'Execution not found')
+        steps = await self.repository.get_steps(execution_id)
+        if not self._can_resume(execution, steps):
+            raise HTTPException(409, 'Execution cannot safely resume; inspect its current result')
+        completed_steps = sorted(steps, key=lambda step: step.step_number)
+        inspection = bool(completed_steps) and len(completed_steps) == len(execution.original_plan) and all(
+            step.step_number == index and step.status == StepStatus.SUCCESS and step.command == definition.get('command')
+            for index, (step, definition) in enumerate(zip(completed_steps, execution.original_plan), 1))
+        return await self._start_execution(execution, auth_token,
+            inspection=inspection or execution.cancel_requested or execution.attempts >= 3, recovery=True)
+
+    def _can_reconcile(self, execution, steps):
+        if execution.repair_sealed:
+            return False
+        if execution.status not in {ExecutionStatus.NEEDS_REVIEW, ExecutionStatus.TIMEOUT,
+                                    ExecutionStatus.PARTIAL_FAILED, ExecutionStatus.FAILED}:
+            return False
+        for step in steps:
+            effect = self._describe_effect(step.command, step.request_data)
+            if step.status == StepStatus.UNKNOWN and effect and step.effect and all(
+                step.effect.get(key) == value for key, value in effect.items()
+            ) and (effect['kind'] not in CREATE_EFFECT_KINDS or step.effect.get('before') == 'absent'):
+                return True
+        return False
+
+    async def verify_completed_execution(self, execution_id, tenant_id, user_id, auth_token):
+        execution = await self.repository.get_execution(execution_id, tenant_id=tenant_id, user_id=user_id)
+        if not execution or execution.cancel_requested or execution.repair_sealed:
+            raise HTTPException(409, '当前执行不能进行只读核验。')
+        task = await self.db['assistant_tasks'].find_one({'_id': execution.task_id, 'tenant_id': tenant_id,
+            'member_id': user_id, 'execution_id': execution_id, 'confirmed_revision': execution.task_revision,
+            'goal_verification_active': True,
+            'cancel_requested': {'$ne': True}})
+        if not task or execution.status not in {ExecutionStatus.COMPLETED, ExecutionStatus.RUNNING}:
+            raise HTTPException(409, '当前任务尚不能只读核验。')
+        if execution.status == ExecutionStatus.RUNNING and (execution.lease_until is None or execution.lease_until > datetime.utcnow()):
+            raise HTTPException(409, '当前核验仍在运行，请稍后读取进度。')
+        steps = sorted(await self.repository.get_steps(execution_id), key=lambda step: step.step_number)
+        if len(steps) != len(execution.original_plan) or not steps or any(
+                step.step_number != index or step.status != StepStatus.SUCCESS or step.command != definition.get('command')
+                for index, (step, definition) in enumerate(zip(steps, execution.original_plan), 1)):
+            raise HTTPException(409, '原步骤不完整或仍有未完成操作，不能重放以代替核验。')
+        return await self._start_execution(execution, auth_token, inspection=True, recovery=True)
+
+    async def reconcile_execution(self, execution_id, tenant_id, user_id, auth_token):
+        execution = await self.repository.get_execution(execution_id, tenant_id=tenant_id, user_id=user_id)
+        if not execution:
+            raise HTTPException(404, 'Execution not found')
+        steps = await self.repository.get_steps(execution_id)
+        if not self._can_reconcile(execution, steps):
+            raise HTTPException(409, 'No supported unknown outcome can be reconciled in this state')
+        return await self._start_execution(execution, auth_token, inspection=execution.cancel_requested or execution.attempts >= 3, recovery=True)
+
+    async def _prepare_step(self, definition, execution_id, number, run_id):
+        for _ in range(3):
+            await self.repository.assert_run_owner(execution_id, run_id)
+            step = await self.repository.create_step(execution_id=execution_id, step_number=number,
+                command=definition.get('command', ''), description=definition.get('description', ''),
+                timeout=definition.get('timeout', 30), run_id=run_id)
+            if step.status == StepStatus.SUCCESS:
+                return step
+            status = StepStatus.PENDING
+            if step.status in {StepStatus.RUNNING, StepStatus.UNKNOWN, StepStatus.FAILED}:
+                if step.status == StepStatus.FAILED and not step.retryable and step.dispatched is False:
+                    status = StepStatus.FAILED
+                elif not self._is_read_only_command(step.command):
+                    status = StepStatus.PENDING if step.dispatched is False else StepStatus.UNKNOWN
+                elif step.status == StepStatus.FAILED and not step.retryable:
+                    status = StepStatus.FAILED
+            adopted = await self.repository.adopt_step(step, run_id, status)
+            if adopted:
+                return adopted
+        raise ExecutionRunLost('Step changed during recovery')
 
     async def _execute_plan_async(
         self,
@@ -380,7 +527,9 @@ class ExecutionEngine:
         tenant_id: int,
         auth_token: str,
         user_id: str,
-        global_timeout: int
+        global_timeout: int,
+        run_id: Optional[str] = None,
+        inspection: bool = False
     ):
         """
         异步执行计划
@@ -394,66 +543,110 @@ class ExecutionEngine:
             global_timeout: 全局超时时间
         """
         step_results: List[StepExecution] = []
-
+        final_status = ExecutionStatus.FAILED
+        error_message = None
+        cancelled = False
         try:
-            # 创建所有步骤记录
             for idx, step_def in enumerate(plan, 1):
-                step = await self.repository.create_step(
-                    execution_id=execution_id,
-                    step_number=idx,
-                    command=step_def.get("command", ""),
-                    description=step_def.get("description", ""),
-                    timeout=step_def.get("timeout", 30)
-                )
+                if run_id:
+                    step = await self._prepare_step(step_def, execution_id, idx, run_id)
+                else:
+                    step = await self.repository.create_step(execution_id=execution_id, step_number=idx,
+                        command=step_def.get("command", ""), description=step_def.get("description", ""),
+                        timeout=step_def.get("timeout", 30))
                 step_results.append(step)
-
-            # 全局超时控制 (Python 3.9 compatible)
-            await asyncio.wait_for(
-                self._execute_all_steps(
-                    execution_id=execution_id,
-                    plan=plan,
-                    step_results=step_results,
-                    tenant_id=tenant_id,
-                    auth_token=auth_token
-                ),
-                timeout=global_timeout
-            )
-
-            # 所有步骤完成，更新执行状态
-            failed_count = sum(1 for s in step_results if s.status == StepStatus.FAILED)
-
-            if failed_count == 0:
+            current = await self.repository.get_execution(execution_id, tenant_id=tenant_id, user_id=user_id)
+            if current and await self.repository.cancellation_requested(current):
+                raise ExecutionCancelled('Task cancellation requested')
+            if run_id:
+                await asyncio.wait_for(self._reconcile_unknowns(step_results, tenant_id, auth_token, run_id, user_id), timeout=10)
+            if inspection and any(step.status != StepStatus.SUCCESS for step in step_results):
+                raise ValueError('Automatic recovery attempt budget exhausted')
+            if any(step.status == StepStatus.FAILED for step in step_results):
+                raise ValueError('A failed operation requires clarification or authorization')
+            if any(step.status == StepStatus.UNKNOWN for step in step_results):
+                raise ValueError('Unknown write outcome requires reconciliation')
+            await asyncio.wait_for(self._execute_all_steps(
+                execution_id=execution_id, plan=plan, step_results=step_results,
+                tenant_id=tenant_id, auth_token=auth_token, user_id=user_id, run_id=run_id), timeout=global_timeout)
+            if all(step.status == StepStatus.SUCCESS for step in step_results):
                 final_status = ExecutionStatus.COMPLETED
-            elif failed_count < len(step_results):
-                final_status = ExecutionStatus.PARTIAL_FAILED
-            else:
-                final_status = ExecutionStatus.FAILED
-
-            await self.repository.update_execution(
-                execution_id=execution_id,
-                status=final_status,
-                completed_at=datetime.utcnow(),
-                completed_steps=len(step_results),
-                failed_steps=failed_count
-            )
-
+        except ExecutionCancelled:
+            error_message = '取消请求已保存，已停止后续操作；已完成结果保留。'
+        except asyncio.CancelledError:
+            cancelled = True
+            error_message = "Execution interrupted; verify unfinished operations before retrying"
+            raise
         except asyncio.TimeoutError:
-            logger.error(f"Execution {execution_id} timed out after {global_timeout}s")
-            await self.repository.update_execution(
-                execution_id=execution_id,
-                status=ExecutionStatus.TIMEOUT,
-                completed_at=datetime.utcnow(),
-                error_message=f"Execution timed out after {global_timeout}s"
-            )
-
-        except Exception as e:
-            logger.error(f"Execution {execution_id} failed: {e}")
-            await self.repository.update_execution(
-                execution_id=execution_id,
-                status=ExecutionStatus.FAILED,
-                completed_at=datetime.utcnow(),
-                error_message=str(e)
-            )
+            final_status = ExecutionStatus.TIMEOUT
+            error_message = "Execution timed out; verify interrupted operations before retrying"
+            logger.error("Execution %s timed out", execution_id)
+        except Exception:
+            error_message = "Execution stopped after a step failed"
+            logger.error("Execution %s stopped after a step failed", execution_id)
+        finally:
+            if run_id:
+                try:
+                    await self.repository.assert_run_owner(execution_id, run_id)
+                except ExecutionRunLost:
+                    return
+            for step in step_results:
+                if step.status in {StepStatus.PENDING, StepStatus.RUNNING}:
+                    step.status = StepStatus.UNKNOWN if step.status == StepStatus.RUNNING and step.dispatched is not False and not self._is_read_only_command(step.command) else StepStatus.SKIPPED
+                    step.error_message = 'Outcome unknown after interruption' if step.status == StepStatus.UNKNOWN else 'Not executed after execution stopped'
+                    step.completed_at = datetime.utcnow()
+                    await self.repository.update_step(step.id, run_id=run_id, status=step.status,
+                        error_message=step.error_message, completed_at=step.completed_at)
+            verification = {}
+            if run_id:
+                try:
+                    await asyncio.wait_for(self._reconcile_unknowns(step_results, tenant_id, auth_token, run_id, user_id), timeout=10)
+                    if step_results and len(step_results) == len(plan):
+                        if all(step.status == StepStatus.SUCCESS for step in step_results):
+                            final_status = ExecutionStatus.COMPLETED
+                        verification = await asyncio.wait_for(self._verify_effects(step_results, tenant_id, auth_token, run_id, user_id), timeout=10)
+                except ExecutionRunLost:
+                    return
+                except Exception:
+                    verification = {'status': 'unavailable', 'checked_at': datetime.utcnow()}
+            succeeded = sum(step.status == StepStatus.SUCCESS for step in step_results)
+            failed = sum(step.status == StepStatus.FAILED for step in step_results)
+            unknown = sum(step.status == StepStatus.UNKNOWN for step in step_results)
+            current = await self.repository.get_execution(execution_id, tenant_id=tenant_id, user_id=user_id)
+            cancellation_requested = bool(current and await self.repository.cancellation_requested(current))
+            if unknown:
+                final_status = ExecutionStatus.NEEDS_REVIEW
+            elif cancellation_requested:
+                final_status = ExecutionStatus.CANCELLED
+                error_message = '后续操作已取消；已完成的操作和结果保留。'
+            elif final_status == ExecutionStatus.FAILED and succeeded:
+                final_status = ExecutionStatus.PARTIAL_FAILED
+            try:
+                await self.repository.update_execution(execution_id=execution_id, run_id=run_id,
+                    status=final_status, completed_at=datetime.utcnow(), completed_steps=succeeded,
+                    failed_steps=failed, unknown_steps=unknown, error_message=error_message, verification=verification)
+            except ExecutionRunLost:
+                return
+            execution = await self.repository.get_execution(execution_id, tenant_id=tenant_id, user_id=user_id)
+            if execution and (not run_id or execution.run_id == run_id):
+                lifecycle = TaskLifecycle(self.db, getattr(self, 'mcp_registry', None),
+                    planning_timeout_resolver=getattr(getattr(self, 'planning_engine', None), 'planning_timeout_resolver', None))
+                pending = bool(getattr(self, 'planning_engine', None) and run_id and not inspection and not cancelled
+                    and not cancellation_requested and execution.status in {ExecutionStatus.FAILED, ExecutionStatus.PARTIAL_FAILED}
+                    and not self._can_resume(execution, step_results))
+                await lifecycle.finish_execution(execution, recovery_pending=pending)
+                if run_id and not inspection and not cancelled and not cancellation_requested and self._can_resume(execution, step_results):
+                    try:
+                        await self.resume_execution(execution_id, tenant_id, user_id, auth_token)
+                    except HTTPException as error:
+                        if error.status_code != 409:
+                            raise
+                elif pending:
+                    try:
+                        await lifecycle.automatic_repair(execution, {'tenant_id': tenant_id, 'member_id': user_id,
+                            'token': auth_token}, self.planning_engine, self)
+                    except Exception:
+                        logger.error('Automatic recovery interrupted for execution %s', execution_id)
 
     async def _execute_all_steps(
         self,
@@ -461,7 +654,9 @@ class ExecutionEngine:
         plan: List[Dict[str, Any]],
         step_results: List[StepExecution],
         tenant_id: int,
-        auth_token: str
+        auth_token: str,
+        user_id: Optional[str] = None,
+        run_id: Optional[str] = None
     ):
         """
         执行所有步骤
@@ -475,13 +670,17 @@ class ExecutionEngine:
         """
         # 顺序执行每个步骤
         for idx, step in enumerate(step_results):
+            if run_id:
+                await self.repository.assert_run_owner(execution_id, run_id)
+            if step.status == StepStatus.SUCCESS:
+                continue
             # 检查是否应该跳过此步骤（基于依赖检查）
             should_skip = self._should_skip_step(idx, step_results, plan)
 
             if should_skip:
                 # 跳过此步骤
                 await self.repository.update_step(
-                    step_id=step.id,
+                    step_id=step.id, run_id=run_id,
                     status=StepStatus.SKIPPED,
                     error_message="Skipped due to failed dependency",
                     completed_at=datetime.utcnow()
@@ -493,7 +692,7 @@ class ExecutionEngine:
                     category="task_execution",
                     action="step_skipped",
                     resource=f"execution:{step.execution_id}:step:{step.step_number}",
-                    subject=auth_token,
+                    subject=user_id,
                     payload={
                         "step_number": step.step_number,
                         "command": step.command,
@@ -509,7 +708,8 @@ class ExecutionEngine:
                 plan=plan,
                 step_results=step_results,
                 tenant_id=tenant_id,
-                auth_token=auth_token
+                auth_token=auth_token,
+                user_id=user_id, run_id=run_id
             )
 
     def _should_skip_step(
@@ -571,7 +771,9 @@ class ExecutionEngine:
         plan: List[Dict[str, Any]],
         step_results: List[StepExecution],
         tenant_id: int,
-        auth_token: str
+        auth_token: str,
+        user_id: Optional[str] = None,
+        run_id: Optional[str] = None
     ):
         """
         执行单个步骤
@@ -583,14 +785,19 @@ class ExecutionEngine:
             tenant_id: 租户 ID
             auth_token: JWT token
         """
+        if run_id:
+            await self.repository.admit_step(step.execution_id, run_id, step.id)
         step_def = plan[step.step_number - 1]  # 获取步骤定义
 
         # 更新步骤状态为运行中
         await self.repository.update_step(
-            step_id=step.id,
+            step_id=step.id, run_id=run_id,
             status=StepStatus.RUNNING,
             started_at=datetime.utcnow()
         )
+
+        step.status = StepStatus.RUNNING
+        step.started_at = datetime.utcnow()
 
         # 解析参数（解析 JSONPath 引用）
         resolved_params = self._resolve_params(
@@ -604,8 +811,7 @@ class ExecutionEngine:
         unresolved_fields = self._find_unresolved_fields(resolved_params, step_def.get('params', {}))
         if unresolved_fields:
             error_msg = f"Step {step.step_number} failed to extract values from previous steps. Could not resolve: {unresolved_fields}. This usually means a previous step did not return the expected data structure."
-            logger.error(error_msg)
-            logger.debug(f"Original params: {step_def.get('params', {})}, Resolved params: {resolved_params}")
+            logger.error("Step %s has unresolved references", step.step_number)
 
             # 更新内存中的步骤对象
             step.status = StepStatus.FAILED
@@ -614,7 +820,7 @@ class ExecutionEngine:
 
             # 更新数据库
             await self.repository.update_step(
-                step_id=step.id,
+                step_id=step.id, run_id=run_id,
                 status=StepStatus.FAILED,
                 error_message=error_msg,
                 completed_at=datetime.utcnow()
@@ -626,7 +832,7 @@ class ExecutionEngine:
                 category="task_execution",
                 action="step_failed",
                 resource=f"execution:{step.execution_id}:step:{step.step_number}",
-                subject=auth_token,
+                subject=user_id,
                 payload={
                     "step_number": step.step_number,
                     "command": step.command,
@@ -636,13 +842,15 @@ class ExecutionEngine:
             raise ValueError(error_msg)
 
         # 记录请求数据
+        step.request_data = resolved_params
         await self.repository.update_step(
-            step_id=step.id,
+            step_id=step.id, run_id=run_id,
             request_data=resolved_params
         )
 
         # 执行步骤并处理结果
         client = None
+        dispatch_started = False
         try:
             response_data = None
             result_content = None  # Human-readable result content
@@ -653,66 +861,89 @@ class ExecutionEngine:
                     resolved_params=resolved_params,
                     step_results=step_results,
                 )
-            # 优先使用 MCP 命令执行
-            elif self.mcp_registry:
-                # 尝试从命令字符串中提取 MCP 名称和工具名称
+            elif step.command.startswith("MCP."):
+                if not self.mcp_registry:
+                    raise ValueError("MCP registry is unavailable")
                 mcp_name, tool_name = self._parse_command_to_mcp(step.command)
+                if not mcp_name or not tool_name:
+                    raise ValueError("Invalid MCP command: expected MCP.server.tool")
+                # 使用 MCP 执行命令
+                logger.info(f"Executing MCP command: {mcp_name}.{tool_name}")
 
-                if mcp_name and tool_name:
-                    # 使用 MCP 执行命令
-                    logger.info(f"Executing MCP command: {mcp_name}.{tool_name}")
-                    
-                    # Extract and flatten parameters for MCP tools
-                    # The planning engine puts parameters in body/query/path/headers structure,
-                    # but MCP tools expect flat parameters at the top level
-                    mcp_params = self._flatten_mcp_params(resolved_params)
-                    mcp_params = self._normalize_mcp_params(mcp_name, tool_name, mcp_params)
-                    
-                    # Add auth_token and tenant_id to MCP command execution
-                    mcp_params["auth_token"] = auth_token
-                    mcp_params["tenant_id"] = tenant_id
-                    
-                    logger.debug(f"MCP params after flattening: {mcp_params}")
+                # Extract and flatten parameters for MCP tools
+                # The planning engine puts parameters in body/query/path/headers structure,
+                # but MCP tools expect flat parameters at the top level
+                mcp_params = self._flatten_mcp_params(resolved_params)
+                mcp_params = self._normalize_mcp_params(mcp_name, tool_name, mcp_params)
 
-                    missing_required_msg = self._validate_required_mcp_params(mcp_name, tool_name, mcp_params)
-                    if missing_required_msg:
-                        logger.error(missing_required_msg)
-                        raise ValueError(missing_required_msg)
-                    
-                    result = await self.mcp_registry.execute_command(
-                        mcp_name=mcp_name,
-                        tool_name=tool_name,
-                        **mcp_params
-                    )
+                # Add auth_token and tenant_id to MCP command execution
+                mcp_params["auth_token"] = auth_token
+                mcp_params["tenant_id"] = tenant_id
 
-                    if result.is_error:
-                        error_msg = f"MCP command failed: {result.content}"
-                        logger.error(error_msg)
-                        raise ValueError(error_msg)
 
-                    response_data = result.data if result.data else result.content
-                    if response_data is None:
-                        response_data = {"success": True}
+                missing_required_msg = self._validate_required_mcp_params(mcp_name, tool_name, mcp_params)
+                if missing_required_msg:
+                    logger.error(missing_required_msg)
+                    raise ValueError(missing_required_msg)
 
-                    # Capture human-readable content from MCP tool result
-                    result_content = result.content
-                    logger.info(f"MCP {mcp_name}.{tool_name} executed: result.content={result.content[:100] if result.content and len(result.content) > 100 else result.content}, result.data={type(result.data).__name__ if result.data else None}")
-
-                    logger.info(f"MCP command executed successfully: {mcp_name}.{tool_name}")
-                else:
-                    # 回退到 HTTP 客户端
-                    logger.warning(f"MCP not found for command: {step.command}, falling back to HTTP")
+                effect = self._describe_effect(step.command, resolved_params)
+                if effect is not None:
                     client = HTTPClient(base_url=settings.membership_service_url, membership_url=settings.membership_service_url)
-                    response_data = await client.execute(
-                        command=step.command,
-                        params=resolved_params,
-                        auth_token=auth_token,
-                        tenant_id=tenant_id,
-                        timeout=step.timeout
-                    )
+                    try:
+                        before = await MembershipOutcomeVerifier(client, tenant_id, auth_token).before(effect)
+                    except Exception:
+                        before = {'before': 'unavailable'}
+                    if effect['kind'] == 'member_delete' and before.get('deletion_before_present') is not True:
+                        raise ValueError('Cannot verify deletion target in the authenticated tenant')
+                    step.effect = dict(effect, **before, checked_at=datetime.utcnow())
+                    await self.repository.update_step(step.id, run_id=run_id, effect=step.effect)
+                if run_id:
+                    await self.repository.admit_step(step.execution_id, run_id, step.id)
+                step.dispatched = True
+                await self.repository.update_step(step.id, run_id=run_id, dispatched=True)
+                dispatch_started = True
+                result = await self.mcp_registry.execute_command(
+                    mcp_name=mcp_name,
+                    tool_name=tool_name,
+                    **mcp_params
+                )
+
+                if result.is_error:
+                    failure = MembershipToolFailure(result)
+                    if mcp_name == 'membership' and failure.failure.get('dispatched') is False:
+                        step.dispatched = False
+                        await self.repository.update_step(step.id, run_id=run_id, dispatched=False)
+                    raise failure
+
+                response_data = result.data if result.data else result.content
+                if step.effect is None:
+                    effect = self._describe_effect(step.command, resolved_params, response_data)
+                    if effect is not None:
+                        step.effect = dict(effect, before='resolved_after_success', checked_at=datetime.utcnow())
+                if response_data is None:
+                    response_data = {"success": True}
+
+                # Capture human-readable content from MCP tool result
+                result_content = result.content
+
+                logger.info(f"MCP command executed successfully: {mcp_name}.{tool_name}")
             else:
-                # 如果没有 MCP registry，直接使用 HTTP 客户端
                 client = HTTPClient(base_url=settings.membership_service_url, membership_url=settings.membership_service_url)
+                effect = self._describe_effect(step.command, resolved_params)
+                if effect is not None:
+                    try:
+                        before = await MembershipOutcomeVerifier(client, tenant_id, auth_token).before(effect)
+                    except Exception:
+                        before = {'before': 'unavailable'}
+                    if effect['kind'] == 'member_delete' and before.get('deletion_before_present') is not True:
+                        raise ValueError('Cannot verify deletion target in the authenticated tenant')
+                    step.effect = dict(effect, **before, checked_at=datetime.utcnow())
+                    await self.repository.update_step(step.id, run_id=run_id, effect=step.effect)
+                if run_id:
+                    await self.repository.admit_step(step.execution_id, run_id, step.id)
+                step.dispatched = True
+                await self.repository.update_step(step.id, run_id=run_id, dispatched=True)
+                dispatch_started = True
                 response_data = await client.execute(
                     command=step.command,
                     params=resolved_params,
@@ -727,17 +958,16 @@ class ExecutionEngine:
                 step.response_data = response_data
                 if result_content:
                     step.result_content = result_content
-                    logger.info(f"Step {step.step_number} result_content: {result_content[:200] if len(result_content) > 200 else result_content}")
                 else:
-                    logger.warning(f"Step {step.step_number} has no result_content, response_data keys: {list(response_data.keys()) if isinstance(response_data, dict) else type(response_data)}")
+                    logger.debug("Step %s returned no tool text", step.step_number)
                 step.status = StepStatus.SUCCESS
                 step.completed_at = datetime.utcnow()
 
                 # 同时更新数据库
                 await self.repository.update_step(
-                    step_id=step.id,
+                    step_id=step.id, run_id=run_id,
                     status=StepStatus.SUCCESS,
-                    response_data=response_data,
+                    response_data=response_data, effect=step.effect,
                     result_content=result_content,
                     completed_at=datetime.utcnow()
                 )
@@ -748,7 +978,7 @@ class ExecutionEngine:
                     category="task_execution",
                     action="step_completed",
                     resource=f"execution:{step.execution_id}:step:{step.step_number}",
-                    subject=auth_token,  # 使用 token 作为主体标识
+                    subject=user_id,
                     payload={
                         "step_number": step.step_number,
                         "command": step.command,
@@ -756,19 +986,30 @@ class ExecutionEngine:
                     }
                 )
 
+        except (ExecutionRunLost, ExecutionCancelled):
+            raise
         except Exception as e:
-            logger.error(f"Step {step.step_number} failed: {e}")
+            logger.error("Step %s failed", step.step_number)
 
             # 更新内存中的步骤对象
-            step.status = StepStatus.FAILED
+            step.status = StepStatus.UNKNOWN if dispatch_started and step.dispatched is not False and not self._is_read_only_command(step.command) else StepStatus.FAILED
             step.error_message = str(e)
+            if isinstance(e, MembershipToolFailure):
+                step.failure = dict(e.failure, code=e.code)
+            else:
+                step.failure = membership_failure(e, 'STEP_EXECUTION_FAILED',
+                    dispatched=step.dispatched is not False).data['failure']
+            step.retryable = (self._is_read_only_command(step.command) or step.dispatched is False) and (
+                (isinstance(e, MembershipToolFailure) and e.transient) or
+                isinstance(e, (httpx.TransportError, TimeoutError)) or
+                (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code >= 500 or e.response.status_code == 429)))
             step.completed_at = datetime.utcnow()
 
             # 记录错误到数据库
             await self.repository.update_step(
-                step_id=step.id,
-                status=StepStatus.FAILED,
-                error_message=str(e),
+                step_id=step.id, run_id=run_id,
+                status=step.status,
+                error_message=str(e), retryable=step.retryable, failure=step.failure,
                 completed_at=datetime.utcnow()
             )
 
@@ -778,11 +1019,13 @@ class ExecutionEngine:
                 category="task_execution",
                 action="step_failed",
                 resource=f"execution:{step.execution_id}:step:{step.step_number}",
-                subject=auth_token,
+                subject=user_id,
                 payload={
                     "step_number": step.step_number,
                     "command": step.command,
-                    "error": str(e)
+                    "error": "Step execution failed", "failure_kind": step.failure.get('kind'),
+                    "http_status": step.failure.get('status'), "retryable": step.retryable,
+                    "dispatched": step.dispatched
                 }
             )
             raise
@@ -791,6 +1034,140 @@ class ExecutionEngine:
             # 清理资源
             if client is not None:
                 await client.close()
+
+    async def _reconcile_unknowns(self, steps, tenant_id, auth_token, run_id, user_id):
+        candidates = [step for step in steps if step.status == StepStatus.UNKNOWN and step.effect
+                      and step.reconciliation.get('run_id') != run_id]
+        if not candidates:
+            return
+        client = HTTPClient(base_url=settings.membership_service_url, membership_url=settings.membership_service_url)
+        try:
+            verifier = MembershipOutcomeVerifier(client, tenant_id, auth_token)
+            for step in candidates:
+                effect = self._describe_effect(step.command, step.request_data)
+                if effect is None or any(step.effect.get(key) != value for key, value in effect.items()):
+                    continue
+                if effect['kind'] in CREATE_EFFECT_KINDS and step.effect.get('before') != 'absent':
+                    continue
+                if effect['kind'] == 'member_delete':
+                    effect = dict(effect, **{key: step.effect[key] for key in
+                        ('deletion_before_present', 'deletion_role_ids', 'deletion_identity_hashes') if key in step.effect})
+                if effect['kind'] == 'member_status':
+                    effect = dict(effect, **{key: step.effect[key] for key in
+                        ('activation_profile_hash', 'activation_orgs_hash', 'activation_roles_hash') if key in step.effect})
+                await self.repository.assert_run_owner(step.execution_id, run_id)
+                try:
+                    observation = await verifier.observe(effect)
+                except Exception:
+                    observation = {'status': 'unavailable'}
+                await self.repository.assert_run_owner(step.execution_id, run_id)
+                step.reconciliation = {'run_id': run_id, 'status': observation['status'], 'checked_at': datetime.utcnow()}
+                changes = {'reconciliation': step.reconciliation}
+                if observation['status'] == 'verified':
+                    step.status, step.response_data = StepStatus.SUCCESS, observation['response']
+                    if step.command == 'MCP.membership.assign_role':
+                        step.response_data = {'member_id': str(effect['member_id']), 'role_id': str(effect['target_id']),
+                                              'resolved_member': None, 'resolved_role': None}
+                    elif step.command == 'MCP.membership.assign_member_to_org':
+                        step.response_data = dict(step.response_data, member_id=str(effect['member_id']),
+                            org_id=str(effect['target_id']), resolved_member=None, resolved_org=None)
+                    step.error_message, step.completed_at = None, datetime.utcnow()
+                    changes.update(status=step.status, response_data=step.response_data,
+                                   error_message=None, completed_at=step.completed_at)
+                await self.repository.update_step(step.id, run_id=run_id, **changes)
+                await self.repository.write_audit_log(tenant_id=tenant_id, category='task_execution',
+                    action='step_reconciled', resource=f'execution:{step.execution_id}:step:{step.step_number}',
+                    subject=user_id, payload={'status': observation['status']})
+        finally:
+            await client.close()
+
+    async def _verify_effects(self, steps, tenant_id, auth_token, run_id, user_id):
+        client = HTTPClient(base_url=settings.membership_service_url, membership_url=settings.membership_service_url)
+        checks = []
+        try:
+            verifier = MembershipOutcomeVerifier(client, tenant_id, auth_token)
+            for step in steps:
+                await self.repository.assert_run_owner(step.execution_id, run_id)
+                if step.status != StepStatus.SUCCESS:
+                    checks.append({'step': step.step_number, 'status': 'not_completed'})
+                    continue
+                if self._is_read_only_command(step.command, params=step.request_data):
+                    continue
+                effect = self._describe_effect(step.command, step.request_data, step.response_data)
+                if effect is None:
+                    checks.append({'step': step.step_number, 'status': 'unsupported'})
+                    continue
+                if (effect['kind'] == 'member_delete' and step.effect
+                        and all(step.effect.get(key) == value for key, value in effect.items())):
+                    effect = dict(effect, **{key: step.effect[key] for key in
+                        ('deletion_before_present', 'deletion_role_ids', 'deletion_identity_hashes') if key in step.effect})
+                if (effect['kind'] == 'member_status' and step.effect
+                        and all(step.effect.get(key) == value for key, value in effect.items())):
+                    effect = dict(effect, **{key: step.effect[key] for key in
+                        ('activation_profile_hash', 'activation_orgs_hash', 'activation_roles_hash') if key in step.effect})
+                if effect['kind'] == 'member_status' and 'activation_roles_hash' in effect:
+                    for later in steps:
+                        if later.step_number <= step.step_number:
+                            continue
+                        subsequent = self._describe_effect(later.command, later.request_data, later.response_data)
+                        if subsequent and subsequent['kind'] == 'roles' and subsequent['member_id'] == effect['member_id']:
+                            effect.pop('activation_roles_hash')
+                            break
+                observed = {}
+                try:
+                    observed = await verifier.observe(effect,
+                        response_id=step.response_data.get('id') if effect['kind'] in CREATE_EFFECT_KINDS and isinstance(step.response_data, dict) else None)
+                    status = observed['status']
+                except Exception:
+                    status = 'unavailable'
+                check = {'step': step.step_number, 'kind': effect['kind'], 'status': status}
+                if effect['kind'] == 'permission_grant':
+                    check.update(member_id=effect['expected']['subject_id'], target_id=effect['expected']['resource_id'],
+                        tenant_id=tenant_id, execution_id=step.execution_id)
+                    if observed.get('authorization'):
+                        check['authorization'] = observed['authorization']
+                if effect['kind'] in {'member', 'member_update', 'member_status', 'member_delete', 'orgs', 'roles', 'org_supervisor', 'org_removal'}:
+                    member = positive_id(step.response_data.get('id')) if effect['kind'] == 'member' and isinstance(step.response_data, dict) else effect.get('member_id')
+                    check.update(member_id=member, target_id=effect.get('target_id'), tenant_id=tenant_id,
+                                 execution_id=step.execution_id)
+                if effect['kind'] == 'member_status' and observed.get('preserved_orgs_hash'):
+                    check['preserved_orgs_hash'] = observed['preserved_orgs_hash']
+                if effect['kind'] == 'member_status' and observed.get('preserved_roles_hash'):
+                    check['preserved_roles_hash'] = observed['preserved_roles_hash']
+                if effect['kind'] == 'member_delete' and observed.get('status') == 'verified':
+                    check.update(deleted_identity_hashes=observed['deleted_identity_hashes'], deleted_role_ids=observed['deleted_role_ids'])
+                checks.append(check)
+            checks.extend(link_readback_evidence(steps, checks, tenant_id))
+            await self.repository.assert_run_owner(steps[0].execution_id, run_id)
+            task = await self.db['assistant_tasks'].find_one({'execution_id': steps[0].execution_id,
+                'tenant_id': tenant_id, 'member_id': user_id, 'execution_run_id': run_id,
+                'status': {'$in': ['running', 'cancelling']}}, {'response.goalReview': 1, 'goal_verification_active': 1})
+            goal = evaluate_goal_requirements((task or {}).get('response', {}).get('goalReview'), steps, checks, self._is_read_only_command)
+            operation_status = 'verified' if all(check['status'] == 'verified' for check in checks) else 'pending'
+            await self.repository.assert_run_owner(steps[0].execution_id, run_id)
+            return {'status': 'verified' if operation_status == 'verified' and goal['status'] == 'verified' else 'pending',
+                    'operation_status': operation_status, 'goal': goal, 'checks': checks,
+                    'reverification': bool(task and task.get('goal_verification_active')), 'checked_at': datetime.utcnow()}
+
+        finally:
+            await client.close()
+
+    def _describe_effect(self, command, params, response_data=None):
+        if command.startswith('MCP.membership.'):
+            tool = command.split('.')[-1]
+            normalized = self._normalize_mcp_params('membership', tool, self._flatten_mcp_params(params))
+            if tool in {'assign_role', 'assign_member_to_org'} and isinstance(response_data, dict):
+                target = 'role_id' if tool == 'assign_role' else 'org_id'
+                for key in ('member_id', target):
+                    if normalized.get(key) is None and response_data.get(key) is not None:
+                        normalized[key] = response_data[key]
+            return describe_mcp_effect(command, normalized)
+        return describe_effect(command, params)
+
+    def _is_read_only_command(self, command: str, *, params=None) -> bool:
+        if command.startswith('MCP.') and params is not None:
+            params = self._flatten_mcp_params(params)
+        return read_only_command(command, self.mcp_registry, params=params)
 
     def _contains_none_values(self, obj: Any) -> bool:
         """
@@ -818,62 +1195,52 @@ class ExecutionEngine:
         - @.name == 'value'
         - @.id == 123
         - @.field != 'value'
+        - @.name == 'USER' && @.active == true
 
         Args:
             items: 要过滤的项目列表
             filter_expr: 过滤表达式，例如 "@.name == 'IBC-AI'"
 
         Returns:
-            过滤后的第一个匹配项，或 None
+            唯一匹配项；条件无效、无匹配或多个匹配时返回 None
         """
+        import ast
+        import json
+        import operator
         import re
-        
-        # 解析过滤表达式
-        # 支持格式：@.field == 'string' 或 @.field == number
-        match = re.match(r"@\.(\w+)\s*(==|!=|>|<|>=|<=)\s*['\"]?([^'\"]*)['\"]?", filter_expr)
-        
-        if not match:
-            logger.warning(f"Cannot parse JSONPath filter: {filter_expr}")
-            return None
-        
-        field_name = match.group(1)
-        operator = match.group(2)
-        value = match.group(3)
-        
-        # 尝试将值转换为数字
-        try:
-            value = int(value)
-        except (ValueError, TypeError):
-            try:
-                value = float(value)
-            except (ValueError, TypeError):
-                pass  # 保持为字符串
-        
-        # 应用过滤器
-        for item in items:
-            if isinstance(item, dict):
-                item_value = item.get(field_name)
-                
-                if operator == "==":
-                    if item_value == value:
-                        return item
-                elif operator == "!=":
-                    if item_value != value:
-                        return item
-                elif operator == ">":
-                    if item_value is not None and item_value > value:
-                        return item
-                elif operator == "<":
-                    if item_value is not None and item_value < value:
-                        return item
-                elif operator == ">=":
-                    if item_value is not None and item_value >= value:
-                        return item
-                elif operator == "<=":
-                    if item_value is not None and item_value <= value:
-                        return item
-        
-        return None
+        token = re.compile(r"""\s*@\.(\w+)\s*(==|!=|>=|<=|>|<)\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|true|false|null|-?\d+(?:\.\d+)?)\s*""")
+        conditions, position = [], 0
+        while position < len(filter_expr):
+            match = token.match(filter_expr, position)
+            if not match:
+                return None
+            raw = match[3]
+            value = ast.literal_eval(raw) if raw.startswith(("'", '"')) else json.loads(raw)
+            conditions.append((match[1], match[2], value))
+            position = match.end()
+            if position == len(filter_expr):
+                break
+            if not filter_expr.startswith('&&', position):
+                return None
+            position += 2
+            if position == len(filter_expr):
+                return None
+        operations = {'==': operator.eq, '!=': operator.ne, '>': operator.gt,
+                      '<': operator.lt, '>=': operator.ge, '<=': operator.le}
+        def matches(item):
+            if not isinstance(item, dict):
+                return False
+            for field, operation, expected in conditions:
+                if field not in item or isinstance(item[field], bool) != isinstance(expected, bool):
+                    return False
+                try:
+                    if not operations[operation](item[field], expected):
+                        return False
+                except TypeError:
+                    return False
+            return True
+        selected = [item for item in items if matches(item)] if conditions else []
+        return selected[0] if len(selected) == 1 else None
 
     def _parse_jsonpath_parts(self, path_str: str) -> List[str]:
         """
@@ -1065,8 +1432,6 @@ class ExecutionEngine:
                 return step.response_data
 
             # 记录原始响应结构用于调试
-            logger.debug(f"Extracting from JSONPath: {jsonpath}")
-            logger.debug(f"Step {step.step_number} response structure: {json.dumps(step.response_data, indent=2, default=str) if isinstance(step.response_data, (dict, list)) else step.response_data}")
 
             # 解析路径，支持 data[0].id 这样的格式
             # 首先需要处理带 [] 的部分
@@ -1078,7 +1443,7 @@ class ExecutionEngine:
 
             for i, part in enumerate(path_parts):
                 if current is None:
-                    logger.error(f"Cannot access path at {'.'.join(path_parts[:i])}, value is None")
+                    logger.error("Result reference encountered a null value")
                     return None
 
                 # 处理过滤器表达式 [?(...)]
@@ -1090,7 +1455,7 @@ class ExecutionEngine:
                         # 尝试应用过滤器
                         filtered = self._apply_jsonpath_filter(current, filter_expr)
                         if filtered is None or (isinstance(filtered, list) and len(filtered) == 0):
-                            logger.error(f"JSONPath filter matched no items: {part}")
+                            logger.error("Result resolution or execution operation failed")
                             return None
                         current = filtered
                     else:
@@ -1105,10 +1470,10 @@ class ExecutionEngine:
                         try:
                             current = current[int(index_str)]
                         except (IndexError, ValueError):
-                            logger.error(f"Array index out of bounds: {part}, array length: {len(current) if isinstance(current, list) else 'N/A'}")
+                            logger.error("Result resolution or execution operation failed")
                             return None
                     else:
-                        logger.error(f"Cannot index non-list with {part}, current type: {type(current).__name__}")
+                        logger.error("Result resolution or execution operation failed")
                         return None
                     continue
 
@@ -1135,20 +1500,20 @@ class ExecutionEngine:
                     if part in current:
                         current = current[part]
                     else:
-                        logger.error(f"Cannot access field '{part}' in dict. Available keys: {list(current.keys())}")
+                        logger.error("Result resolution or execution operation failed")
                         return None
                 elif isinstance(current, list):
                     # 如果不是 [N] 格式，无法在列表上访问字段
-                    logger.error(f"Cannot access field '{part}' in list. Expected array index like [0]")
+                    logger.error("Result resolution or execution operation failed")
                     return None
                 else:
-                    logger.error(f"Cannot access path: {part}, current value type: {type(current).__name__}")
+                    logger.error("Result resolution or execution operation failed")
                     return None
 
             return current
 
-        except Exception as e:
-            logger.error(f"Failed to parse JSONPath {jsonpath}: {e}")
+        except Exception:
+            logger.error("Result reference resolution failed")
             
             # 智能回退逻辑：尝试多种可能的响应结构
             try:
@@ -1172,15 +1537,6 @@ class ExecutionEngine:
                 field_name = remaining.split(".")[-1] if "." in remaining else remaining
                 if not field_name or field_name in ["response", "body", "data"]:
                     field_name = None
-                
-                logger.debug(f"Fallback extraction for step {step_idx}: field_name={field_name}, remaining={remaining}")
-                logger.debug(f"Response data type: {type(step.response_data).__name__}")
-                if isinstance(step.response_data, dict):
-                    logger.debug(f"Response data keys: {list(step.response_data.keys())}")
-                elif isinstance(step.response_data, list):
-                    logger.debug(f"Response is list with {len(step.response_data)} items")
-                    if step.response_data and isinstance(step.response_data[0], dict):
-                        logger.debug(f"First item keys: {list(step.response_data[0].keys())}")
                 
                 # 尝试的路径优先级
                 candidates = []
@@ -1227,7 +1583,6 @@ class ExecutionEngine:
                             for possible_name in possible_field_names:
                                 if possible_name in candidate:
                                     result = candidate[possible_name]
-                                    logger.info(f"Fallback: Successfully extracted '{possible_name}' = {result}")
                                     return result
                 
                 # 如果没找到特定字段，尝试直接返回第一个项
@@ -1235,16 +1590,15 @@ class ExecutionEngine:
                     logger.info(f"Fallback: Returning first item from candidates")
                     return candidates[0]
                 
-                logger.error(f"Could not find field '{field_name}' in any candidate structure")
+                logger.error("Result resolution or execution operation failed")
                 # 最后的尝试：打印响应数据供调试
-                logger.error(f"Response data: {json.dumps(step.response_data, indent=2, default=str)[:500]}")
                 return None
                 
-            except Exception as fallback_e:
-                logger.error(f"Fallback JSONPath extraction failed: {fallback_e}", exc_info=True)
+            except Exception:
+                logger.error("Result resolution or execution operation failed")
                 return None
 
-    async def get_execution(self, execution_id: str) -> Optional[ExecutionDetailResponse]:
+    async def get_execution(self, execution_id: str, tenant_id: Optional[int] = None, user_id: Optional[str] = None) -> Optional[ExecutionDetailResponse]:
         """
         获取执行详情
 
@@ -1254,24 +1608,55 @@ class ExecutionEngine:
         Returns:
             执行详情响应
         """
-        execution = await self.repository.get_execution(execution_id)
+        execution = await self.repository.get_execution(execution_id, tenant_id=tenant_id, user_id=user_id)
         if not execution:
-            return None
+            task = await self.db['assistant_tasks'].find_one({'execution_id': execution_id,
+                'tenant_id': tenant_id, 'member_id': user_id, 'execution_status': 'queued',
+                'status': {'$in': ['running', 'cancelling']}})
+            if not task:
+                return None
+            return ExecutionDetailResponse(execution_id=execution_id, status=ExecutionStatus.QUEUED,
+                global_timeout=task.get('execution_timeout'), repair_timeout_seconds=task.get('planning_timeout_seconds', MEMBERSHIP_CHAT_TIMEOUT_SECONDS),
+                total_steps=len(task.get('response', {}).get('plan', [])), completed_steps=0, failed_steps=0,
+                started_at=None, completed_at=None, error_message=None, steps=[],
+                task_id=task['_id'], task_revision=task.get('confirmed_revision'),
+                current_task_revision=task['revision'], task_state=task['status'],
+                cancel_requested=task.get('cancel_requested', False), can_continue_task=TaskLifecycle.can_continue(task),
+                original_goal=task['goal'], user_summary=UserExecutionSummary(headline='正在衔接执行记录',
+                    summary='已确认的计划已保存，尚未开始业务操作。', statusLabel='queued', detailLines=[]))
 
         steps = await self.repository.get_steps(execution_id)
 
+        task = None
+        if execution.task_id:
+            task = await self.db['assistant_tasks'].find_one({'_id': execution.task_id,
+                'tenant_id': execution.tenant_id, 'member_id': execution.created_by})
+        summary = self._build_execution_user_summary(execution, steps)
+        if task and task['status'] == 'cancelled':
+            summary = UserExecutionSummary(headline='后续操作已取消', summary='后续方案已停止；已完成的操作和结果保留。',
+                statusLabel='cancelled', detailLines=summary.detail_lines)
         return ExecutionDetailResponse(
-            execution_id=execution.id,
+            successor_execution_id=task.get('execution_id') if task and task.get('execution_id') != execution.id else None,
+            task_response=TaskLifecycle.response(task).model_dump(by_alias=True) if task and task.get('response') and task.get('repair_source_execution_id') else None,
+            recovery=task.get('recovery', {}) if task else {}, can_continue_task=TaskLifecycle.can_continue(task) if task else False,
+            current_task_revision=task['revision'] if task else None,
+            task_state=task['status'] if task else None,
+            repair_attempts=task.get('repair_count', 0) if task else 0,
+            execution_id=execution.id, cancel_requested=execution.cancel_requested,
+            can_resume=self._can_resume(execution, steps), can_reconcile=self._can_reconcile(execution, steps), attempts=execution.attempts,
+            lease_until=execution.lease_until, global_timeout=execution.global_timeout,
+            repair_timeout_seconds=task.get('planning_timeout_seconds', MEMBERSHIP_CHAT_TIMEOUT_SECONDS) if task else MEMBERSHIP_CHAT_TIMEOUT_SECONDS,
+            task_id=execution.task_id, task_revision=execution.task_revision,
             status=execution.status,
             total_steps=execution.total_steps,
             completed_steps=execution.completed_steps,
-            failed_steps=execution.failed_steps,
+            failed_steps=execution.failed_steps, unknown_steps=execution.unknown_steps, verification=execution.verification,
             started_at=execution.started_at,
             completed_at=execution.completed_at,
             error_message=execution.error_message,
             original_goal=execution.original_goal,
             steps=[step.model_dump(by_alias=True) for step in steps],
-            user_summary=self._build_execution_user_summary(execution, steps),
+            user_summary=summary,
             repair_hint=self._build_repair_hint(execution, steps),
         )
 
@@ -1279,7 +1664,9 @@ class ExecutionEngine:
         self,
         execution_id: str,
         request: RollbackRequest,
-        user_id: str
+        user_id: str,
+        auth_token: str,
+        tenant_id: int
     ) -> RollbackResponse:
         """
         回滚执行
@@ -1292,13 +1679,16 @@ class ExecutionEngine:
         Returns:
             回滚响应
         """
-        execution = await self.repository.get_execution(execution_id)
+        execution = await self.repository.get_execution(execution_id, tenant_id=tenant_id, user_id=user_id)
         if not execution:
             return RollbackResponse(
                 status="error",
                 rolled_back_steps=0,
                 message="Execution not found"
             )
+
+        if execution.task_id or execution.repair_sealed or execution.source_execution_id:
+            raise HTTPException(409, '已复用完成结果的任务不能通过旧执行回滚。')
 
         # 获取所有步骤
         all_steps = await self.repository.get_steps(execution_id)
@@ -1325,7 +1715,7 @@ class ExecutionEngine:
                     await http_client.execute(
                         command=step.rollback_command,
                         params={},  # 回滚命令通常不需要参数
-                        auth_token=user_id,  # 使用 user_id 作为 token
+                        auth_token=auth_token,
                         tenant_id=execution.tenant_id,
                         timeout=30
                     )
@@ -1351,8 +1741,8 @@ class ExecutionEngine:
                         }
                     )
 
-                except Exception as e:
-                    logger.error(f"Rollback step {step.step_number} failed: {e}")
+                except Exception:
+                    logger.error("Rollback step %s failed", step.step_number)
                     await self.repository.update_step(
                         step_id=step.id,
                         rollback_status="failed"
@@ -1371,7 +1761,7 @@ class ExecutionEngine:
             )
 
         except Exception as e:
-            logger.error(f"Rollback execution {execution_id} failed: {e}")
+            logger.error("Result resolution or execution operation failed")
             return RollbackResponse(
                 status="error",
                 rolled_back_steps=rolled_back_count,
@@ -1382,111 +1772,12 @@ class ExecutionEngine:
             await http_client.close()
 
     def _parse_command_to_mcp(self, command: str) -> tuple[Optional[str], Optional[str]]:
-        """
-        Parse a command string to extract MCP name and tool name.
-
-        This method handles both traditional HTTP commands and MCP commands.
-        For example:
-        - "POST /v1/members" -> ("membership", "create_member")
-        - "GET /v1/members/{id}" -> ("membership", "get_member")
-        - "GET /v2/time" -> ("test", "get_time")
-        - "MCP.membership.create_member" -> ("membership", "create_member")
-        - "MCP.test.get_time" -> ("test", "get_time")
-
-        Args:
-            command: The command string to parse
-
-        Returns:
-            Tuple of (mcp_name, tool_name) or (None, None) if no match found
-        """
-        if not command:
-            return None, None
-
-        # First, check if it's already an MCP command
-        if command.startswith("MCP."):
-            # Parse MCP format: "MCP.membership.create_member"
-            parts = command.split(".")
-            if len(parts) == 3:
-                # Skip the "MCP" prefix
-                mcp_name = parts[1]
-                tool_name = parts[2]
-                logger.info(f"Found MCP command: {mcp_name}.{tool_name}")
-                return mcp_name, tool_name
-
-        # Define command-to-MCP mappings
-        command_mappings = {
-            # Membership operations
-            "POST /v1/members": ("membership", "create_member"),
-            "POST /v1/members/{id}": ("membership", "update_member"),
-            "GET /v1/members": ("membership", "list_members"),
-            "GET /v1/members/{id}": ("membership", "get_member"),
-            "DELETE /v1/members/{id}": ("membership", "delete_member"),
-            "GET /v1/roles": ("membership", "list_roles"),
-            "POST /v1/members/{id}/roles": ("membership", "assign_role"),
-
-            # Test operations
-            "GET /v2/time": ("test", "get_time"),
-            "GET /v2/echo": ("test", "echo"),
-            "POST /v2/calculate": ("test", "add"),
-
-            # More commands can be added here
-        }
-
-        # Exact match first
-        if command in command_mappings:
-            return command_mappings[command]
-
-        # Pattern matching for dynamic parameters
-        for pattern, (mcp_name, tool_name) in command_mappings.items():
-            if pattern.endswith("{id}"):
-                # Extract the base path
-                base_pattern = pattern.replace("/{id}", "")
-                base_command = command.rsplit("/", 1)[0]
-                if base_command == base_pattern:
-                    return mcp_name, tool_name
-
-        # For now, fall back to simple extraction based on path segments
-        try:
-            parts = command.split()
-            if len(parts) >= 2:
-                method, path = parts[0], parts[1]
-
-                # Extract the main path segment after /v1/ or /v2/
-                if "/v1/" in path or "/v2/" in path:
-                    path_segments = path.split("/")
-                    if len(path_segments) >= 3:
-                        main_segment = path_segments[2]
-
-                        # Map main segments to tools
-                        if main_segment == "members":
-                            if method == "POST":
-                                return "membership", "create_member"
-                            elif method == "GET" and len(path_segments) == 3:
-                                return "membership", "list_members"
-                            elif method == "GET" and len(path_segments) == 4:
-                                return "membership", "get_member"
-                            elif method == "DELETE" and len(path_segments) == 4:
-                                return "membership", "delete_member"
-                            elif method == "POST" and len(path_segments) == 4:
-                                return "membership", "update_member"
-                        elif main_segment == "roles":
-                            if method == "GET":
-                                return "membership", "list_roles"
-                            elif method == "POST" and len(path_segments) > 3:
-                                return "membership", "assign_role"
-                        elif main_segment == "time":
-                            if method == "GET":
-                                return "test", "get_time"
-                        elif main_segment == "echo":
-                            if method == "GET":
-                                return "test", "echo"
-                        elif main_segment == "calculate":
-                            if method == "POST":
-                                return "test", "add"
-
-        except Exception as e:
-            logger.warning(f"Error parsing command '{command}': {e}")
-
+        """Only explicit MCP commands select an MCP tool; HTTP commands stay HTTP."""
+        parts = command.split(".")
+        if len(parts) == 3 and parts[0] == "MCP" and all(
+            re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in parts[1:]
+        ):
+            return parts[1], parts[2]
         return None, None
 
     def _normalize_mcp_params(
@@ -1506,8 +1797,10 @@ class ExecutionEngine:
         }
 
         for source_key, target_key in alias_map.get((mcp_name, tool_name), {}).items():
-            if source_key in normalized and target_key not in normalized:
-                normalized[target_key] = normalized[source_key]
+            if source_key in normalized:
+                if target_key in normalized and str(normalized[target_key]) != str(normalized[source_key]):
+                    raise ValueError("成员标识相互冲突，请明确操作目标。")
+                normalized[target_key] = normalized.pop(source_key)
 
         return normalized
 

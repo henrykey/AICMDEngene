@@ -1,3 +1,5 @@
+import json
+from unittest.mock import AsyncMock
 import pytest
 from src.services.planning_engine import PlanningEngine
 from src.models.models import TaskRequest, TaskRequestContext, PlanStep
@@ -98,19 +100,19 @@ class TestPlanningEngine:
         request = TaskRequest(
             goal="Create a user",
             context=TaskRequestContext(
-                tenant_id=1,
+                tenant_id="1",
                 command_set_names=["non_existent"]
             )
         )
 
-        response = await engine.plan_task(request, tenant_id=1)
+        response = await engine.plan_task(request, tenant_id=1, user_id='19', auth_token='caller')
 
         assert response.type == "clarification_needed"
         assert response.confidence == 0.0
         assert "No available commands" in response.question
 
     @pytest.mark.asyncio
-    async def test_plan_task_with_commands(self, populated_test_db):
+    async def test_plan_task_with_commands(self, populated_test_db, monkeypatch):
         """Test planning with available commands."""
         test_db, command_set_id = populated_test_db
         engine = PlanningEngine(test_db)
@@ -118,15 +120,22 @@ class TestPlanningEngine:
         request = TaskRequest(
             goal="Create a new user account",
             context=TaskRequestContext(
-                tenant_id=1,
+                tenant_id="1",
                 command_set_names=["test_user_management"]
             )
         )
 
-        # Note: This test will make an actual LLM call
-        # In a real test environment, you'd mock the LLM client
-        # For now, we'll skip this test or mark it as integration test
-        pytest.skip("Requires LLM mocking - mark as integration test")
+        engine._get_system_state = AsyncMock(return_value='')
+        proposal = {'plan': [{'step': 1, 'command': 'POST /users', 'description': 'Create user',
+            'params': {'body': {'username': 'employee', 'email': 'employee@example.invalid'}}}], 'confidence': 1}
+        review = {'covered': True, 'requirements': [{'requirement': request.goal,
+            'verification_kind': 'state', 'steps': [1]}], 'missing_requirements': [], 'unrequested_steps': []}
+        model = AsyncMock(side_effect=[json.dumps(proposal), json.dumps(review)])
+        monkeypatch.setattr('src.services.planning_engine.llm_client.generate_response', model)
+        response = await engine.plan_task(request, tenant_id=1, user_id='19', auth_token='caller')
+        assert response.type == 'plan_ready' and response.goal_review.covered
+        assert [step.command for step in response.plan] == ['POST /users']
+        assert model.await_count == 2
 
     @pytest.mark.asyncio
     async def test_build_prompt_structure(self, populated_test_db):

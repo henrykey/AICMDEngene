@@ -14,16 +14,14 @@ from urllib.parse import urljoin
 
 from ..mcp import BaseMCPServer, Tool, ToolResult
 from ..services.http_client import HTTPClient
+from ..services.membership_directory import DirectoryIncomplete, read_directory
+from ..services.membership_contracts import member_create_payload, membership_failure
 from ..core.config import settings
 from ..services.llm_client import llm_client
 
 logger = logging.getLogger(__name__)
 
 _UNSET = object()
-
-
-class DirectoryIncomplete(Exception):
-    """The directory could not be read completely, so no answer about it (a unique match, no match) may be given."""
 
 
 class MembershipMCPServer(BaseMCPServer):
@@ -49,6 +47,11 @@ class MembershipMCPServer(BaseMCPServer):
         self.http_client = HTTPClient(base_url=self.base_url, membership_url=self.base_url)
         self._audit_system_tokens: Dict[int, str] = {}
         self._register_tools()
+        for name in ("create_member", "update_member", "update_member_password", "manage_auth_session",
+                     "create_llm_provider", "update_llm_provider", "list_members", "get_member_id", "get_member",
+                     "get_member_roles", "get_member_orgs", "assign_role", "assign_member_to_org",
+                     "get_member_effective_permissions", "create_org", "create_role"):
+            self.tools[name].input_schema["additionalProperties"] = False
 
     def _execution_token(self, value):
         token = self.auth_token if value is _UNSET else value
@@ -67,8 +70,8 @@ class MembershipMCPServer(BaseMCPServer):
         # List members tool
         self.register_tool(Tool(
             name="list_members",
-            description="List all members in the organization",
-            semantic_description="获取成员列表，可用于查找成员、定位 member_id，或作为后续成员详情和权限查询的候选集来源。",
+            description="List a page of members visible through the selected tenant API",
+            semantic_description="获取成员列表，可用于查找成员、定位 member_id，或作为后续成员详情和权限查询的候选集来源。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "查找成员",
                 "显示成员详情前先定位成员",
@@ -79,7 +82,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "显示用户 admin 的详细信息",
                 "王维宏有哪些访问权？",
             ],
-            output_description="返回成员对象数组，常见字段包括 id、username、fullName、email、status。",
+            output_description="返回原始分页对象：data 为当前页成员数组，meta 为分页信息；不是全部成员数组。",
             tags=["membership", "member", "lookup", "list", "task_tool"],
             input_schema={
                 "type": "object",
@@ -115,7 +118,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="get_member",
             description="Get details of a specific member by member ID or by query such as username, full name, or email",
-            semantic_description="获取成员详细信息。支持直接给 member_id，也支持根据用户名、姓名、邮箱等线索先自动解析成员再查详情。",
+            semantic_description="获取成员详细信息。支持直接给 member_id，也支持根据用户名、姓名、邮箱等线索先自动解析成员再查详情。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "显示成员详细信息",
                 "根据用户名查看成员档案",
@@ -127,6 +130,7 @@ class MembershipMCPServer(BaseMCPServer):
             output_description="返回成员详细信息，并包含 resolved_member_id、resolved_member 等解析结果。",
             tags=["membership", "member", "profile", "lookup", "task_tool"],
             input_schema={
+                "anyOf": [{"required": ["member_id"]}, {"required": ["query"]}],
                 "type": "object",
                 "properties": {
                     "member_id": {
@@ -154,7 +158,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="get_member_id",
             description="Resolve a member ID from member details such as username, full name, email, nickname, or alias",
-            semantic_description="根据用户名、姓名、邮箱、昵称等线索解析唯一成员 ID。可直接接收完整成员数组，也可内部自动查询成员列表。",
+            semantic_description="根据用户名、姓名、邮箱、昵称等线索解析唯一成员 ID。可直接接收完整成员数组，也可内部自动查询成员列表。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "根据自然语言线索获取成员 ID",
                 "为成员详情、权限、组织查询提供 member_id",
@@ -199,7 +203,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="create_member",
             description="Create a new member",
-            semantic_description="创建新成员账号。用于新增真实成员或虚拟成员，为后续组织关联、角色分配和权限授予提供主体。",
+            semantic_description="创建新成员账号。用于新增真实成员或虚拟成员，为后续组织关联、角色分配和权限授予提供主体。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "创建新用户",
                 "创建测试成员或虚拟成员",
@@ -209,7 +213,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "创建一个用户名为 zhangsan 的成员",
                 "新增测试用户 test_user_01，邮箱 test@example.com",
             ],
-            output_description="返回新建成员的详细信息，通常包含 id、username、email、status、is_virtual 等字段。",
+            output_description="返回新建成员的详细信息，通常包含 id、username、email、status、isVirtual 等字段。",
             tags=["membership", "member", "create", "management", "task_tool"],
             input_schema={
                 "type": "object",
@@ -224,13 +228,18 @@ class MembershipMCPServer(BaseMCPServer):
                     },
                     "password": {
                         "type": "string",
-                        "description": "Password (optional, will be auto-generated if not provided)"
+                        "description": "Optional initial password for non-virtual members; omission does not establish a password"
                     },
                     "is_virtual": {
                         "type": "boolean",
                         "description": "Whether this is a virtual user",
-                        "default": True
+                        "default": False
                     },
+                    "agent_type": {"type": "string", "description": "Virtual member agent type; required when is_virtual is true"},
+                    "owner_member_id": {"type": "integer", "minimum": 1, "description": "Virtual member owner; required when is_virtual is true"},
+                    "full_name": {"type": "string", "description": "Member display/full name, sent as fullName"},
+                    "nickname": {"type": "string", "description": "Member nickname"},
+                    "phone": {"type": "string", "description": "Member phone number"},
                     "auth_token": {
                         "type": "string",
                         "description": "Authentication token (optional, will use default if not provided)"
@@ -240,7 +249,9 @@ class MembershipMCPServer(BaseMCPServer):
                         "description": "Tenant ID (optional, will use default if not provided)"
                     }
                 },
-                "required": ["username", "email"]
+                "required": ["username", "email"],
+                "allOf": [{"if": {"properties": {"is_virtual": {"const": True}}, "required": ["is_virtual"]},
+                           "then": {"required": ["agent_type", "owner_member_id"]}}]
             },
             handler=self.create_member
         ))
@@ -249,17 +260,17 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="update_member",
             description="Update a member's information",
-            semantic_description="更新成员基本资料，如用户名、邮箱或虚拟成员状态。适用于成员档案维护。",
+            semantic_description="更新成员基本资料，如姓名、昵称、邮箱、电话或账号状态。适用于成员档案维护。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 仅支持当前MemberUpdate的fullName、nickname、email、phone、status；不修改username或虚拟成员类型，旧字段会在请求前拒绝。",
             use_cases=[
                 "修改成员资料",
-                "修正用户名或邮箱",
-                "调整成员虚拟身份标记",
+                "修正姓名或邮箱",
+                "调整成员账号状态",
             ],
             natural_language_examples=[
                 "把成员 19 的邮箱改成 wangwh@example.com",
                 "更新 admin 用户的资料",
             ],
-            output_description="返回更新后的成员信息或更新结果，通常包含 member_id 和最新成员对象。",
+            output_description="返回当前API的Member对象，标识字段为id；不额外添加member_id或member包装。",
             tags=["membership", "member", "update", "management", "task_tool"],
             input_schema={
                 "type": "object",
@@ -268,18 +279,15 @@ class MembershipMCPServer(BaseMCPServer):
                         "type": "string",
                         "description": "Member ID"
                     },
-                    "username": {
-                        "type": "string",
-                        "description": "New username (optional)"
-                    },
+                    "full_name": {"type": "string", "description": "New full/display name, sent as fullName"},
+                    "nickname": {"type": "string", "description": "New nickname"},
+                    "phone": {"type": "string", "description": "New phone number"},
                     "email": {
                         "type": "string",
                         "description": "New email (optional)"
                     },
-                    "is_virtual": {
-                        "type": "boolean",
-                        "description": "Update virtual status (optional)"
-                    },
+                    "status": {"type": "string", "enum": ["active", "inactive", "suspended"],
+                               "description": "Member status; disabling affects subsequent authentication"},
                     "auth_token": {
                         "type": "string",
                         "description": "Authentication token (optional, will use default if not provided)"
@@ -298,7 +306,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="delete_member",
             description="Delete a member",
-            semantic_description="删除成员账号。用于移除不再需要的成员记录，此操作通常是管理类高风险操作。",
+            semantic_description="默认API物理删除全局成员及其组织关系，影响该成员跨租户的存在性；不是只移除当前租户归属，临时停用应使用deactivate。其他关联记录受数据库约束影响，不保证全部权限记录已清理。legacy profile才是停用语义。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "删除测试成员",
                 "移除错误创建的成员",
@@ -307,7 +315,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "删除成员 25",
                 "把这个测试用户删掉",
             ],
-            output_description="返回删除操作结果，通常包含删除状态、member_id 或后端确认信息。",
+            output_description="默认API成功为204无业务响应正文，不保证包含member_id；删除结果需另行读取核验。",
             tags=["membership", "member", "delete", "management", "dangerous_tool"],
             input_schema={
                 "type": "object",
@@ -334,7 +342,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="update_member_password",
             description="Update a member's password",
-            semantic_description="重置或修改成员密码。用于密码过期处理、人工重置密码或初始化账号密码。",
+            semantic_description="修改全局成员密码。本人改密（包括root/管理员本人）必须提供current_password；重置他人仅限API允许的系统管理员及目标租户范围。成功会使既有JWT失效；不能把它当成独立租户内的局部密码。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "重置成员密码",
                 "处理密码过期",
@@ -344,7 +352,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "把 admin 的密码改成新密码",
                 "重置成员 1 的密码",
             ],
-            output_description="返回密码更新结果，通常包含 member_id、操作状态和后端确认信息。",
+            output_description="成功为HTTP204无业务响应正文；不保证包含member_id或密码字段，绝不回显新旧密码。",
             tags=["membership", "member", "password", "security", "task_tool"],
             input_schema={
                 "type": "object",
@@ -355,7 +363,11 @@ class MembershipMCPServer(BaseMCPServer):
                     },
                     "password": {
                         "type": "string",
-                        "description": "New password"
+                        "description": "New password; server policy requires a nonblank value of at least eight characters"
+                    },
+                    "current_password": {
+                        "type": "string",
+                        "description": "Current password, required for self-service even for root/admin; omitted only for an authorized reset of another member"
                     },
                     "auth_token": {
                         "type": "string",
@@ -374,8 +386,8 @@ class MembershipMCPServer(BaseMCPServer):
         # List roles tool
         self.register_tool(Tool(
             name="list_roles",
-            description="List all available roles",
-            semantic_description="获取角色列表，可用于按角色名称、编码定位角色，也可作为后续角色权限查询和成员赋角色的候选集来源。",
+            description="List roles returned by the selected tenant API; completeness depends on its paging limits",
+            semantic_description="获取角色列表，可用于按角色名称、编码定位角色，也可作为后续角色权限查询和成员赋角色的候选集来源。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "查找角色",
                 "给成员赋角色前先定位角色",
@@ -385,7 +397,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "管理员角色对应哪个 role？",
                 "显示 System Administrator 角色的权限",
             ],
-            output_description="返回角色对象数组，常见字段包括 id、name、code、org_id、description。",
+            output_description="返回原始分页对象 data/meta，角色字段以当前 API 为准，不保证存在 code。当前 API 可能忽略翻页和 search，不能据一页断言完整名单。",
             tags=["membership", "role", "lookup", "list", "task_tool"],
             input_schema={
                 "type": "object",
@@ -420,7 +432,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="lookup_role",
             description="Resolve a role ID from role details such as name, code, or description",
-            semantic_description="根据角色名称、编码或描述解析唯一角色 ID。可直接接收完整角色数组，也可内部自动查询角色列表。",
+            semantic_description="根据角色名称、编码或描述解析唯一角色 ID。可直接接收完整角色数组，也可内部自动查询角色列表。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "根据自然语言线索获取角色 ID",
                 "为角色权限查询和成员赋角色提供 role_id",
@@ -429,7 +441,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "System Administrator 的角色 ID 是多少？",
                 "管理员角色对应哪个 role？",
             ],
-            output_description="返回 status、role_id、matched_role、candidates，用于后续步骤继续执行。",
+            output_description="默认 content 为可读文本；response_format=json 时 content 为 membership.directory_lookup.v1 JSON（kind、query、status、message，唯一时 id/match，多匹配时 candidates）；data 保留相同结果。",
             tags=["membership", "role", "id_resolution", "lookup", "task_tool"],
             input_schema={
                 "type": "object",
@@ -477,7 +489,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="create_role",
             description="Create a new role/position in an organization",
-            semantic_description="在指定组织下创建角色或岗位。用于后续给成员赋角色，并通过角色集中管理权限。",
+            semantic_description="在指定组织下创建角色或岗位。用于后续给成员赋角色，并通过角色集中管理权限。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 创建前完整读组织及角色目录；完全同名同属性时复用，冲突需澄清。岗位不等于成员任职或资源授权。",
             use_cases=[
                 "创建岗位角色",
                 "创建组织内的新角色",
@@ -485,9 +497,9 @@ class MembershipMCPServer(BaseMCPServer):
             ],
             natural_language_examples=[
                 "在研发部创建一个 DevOps 角色",
-                "新增一个 code 为 hr_admin 的角色",
+                "在研发部新增编制为 3 的工程师岗位",
             ],
-            output_description="返回新建角色信息，通常包含 id、name、code、org_id、description、active。",
+            output_description="返回新建或完全匹配而复用的原始角色/岗位对象；不额外注入 created/reused 标记；不证明成员已有该角色或任何权限。",
             tags=["membership", "role", "create", "management", "task_tool"],
             input_schema={
                 "type": "object",
@@ -495,10 +507,6 @@ class MembershipMCPServer(BaseMCPServer):
                     "name": {
                         "type": "string",
                         "description": "Role name"
-                    },
-                    "code": {
-                        "type": "string",
-                        "description": "Role code (optional, auto-generated when omitted)"
                     },
                     "org_id": {
                         "type": "integer",
@@ -512,6 +520,14 @@ class MembershipMCPServer(BaseMCPServer):
                         "type": "boolean",
                         "description": "Whether this is a position role",
                         "default": False
+                    },
+                    "headcount": {
+                        "type": "integer", "minimum": 0,
+                        "description": "Position headcount (optional)"
+                    },
+                    "is_unique": {
+                        "type": "boolean",
+                        "description": "Whether this is a unique position (optional)"
                     },
                     "active": {
                         "type": "boolean",
@@ -536,7 +552,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="assign_role",
             description="Assign a role to a member by IDs or by member/role query",
-            semantic_description="让成员具备某个角色。支持直接传 member_id/role_id，也支持按成员名称和角色名称自动解析后完成赋权。",
+            semantic_description="让成员具备某个角色。支持直接传 member_id/role_id，也支持按成员名称和角色名称自动解析后完成赋权。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 只建立成员角色关联；实际资源权限需另用明确resource/action的鉴权接口核验，不能从成功响应推断。",
             use_cases=[
                 "给成员赋角色",
                 "根据自然语言指定成员和角色完成关联",
@@ -548,6 +564,7 @@ class MembershipMCPServer(BaseMCPServer):
             output_description="返回 member_id、role_id、resolved_member、resolved_role 以及赋权结果。",
             tags=["membership", "member", "role", "assignment", "task_tool"],
             input_schema={
+                "allOf": [{"anyOf": [{"required": ["member_id"]}, {"required": ["member_query"]}]}, {"anyOf": [{"required": ["role_id"]}, {"required": ["role_query"]}]}],
                 "type": "object",
                 "properties": {
                     "member_id": {
@@ -582,8 +599,8 @@ class MembershipMCPServer(BaseMCPServer):
         # List organizations tool
         self.register_tool(Tool(
             name="list_orgs",
-            description="List all organization units",
-            semantic_description="获取组织列表，可用于按名称或编码定位组织，也可作为创建下级组织、成员入组织等任务的候选集来源。",
+            description="List a page of organization units in the selected scope",
+            semantic_description="获取组织列表，可用于按名称或编码定位组织，也可作为创建下级组织、成员入组织等任务的候选集来源。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "查找组织",
                 "在创建或关联前定位组织",
@@ -592,7 +609,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "研发部对应哪个组织？",
                 "把某成员加入工程部之前先找工程部",
             ],
-            output_description="返回组织对象数组，常见字段包括 id、name、code、type、parentId。",
+            output_description="返回原始分页对象 data/meta；不是全量组织树，不能据单页判定全部组织。",
             tags=["membership", "org", "lookup", "list", "task_tool"],
             input_schema={
                 "type": "object",
@@ -627,7 +644,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="lookup_org",
             description="Resolve an organization unit ID from organization details such as name, code, or type",
-            semantic_description="根据组织名称、编码或类型解析唯一组织 ID。可直接接收完整组织数组，也可内部自动查询组织列表。",
+            semantic_description="根据组织名称、编码或类型解析唯一组织 ID。可直接接收完整组织数组，也可内部自动查询组织列表。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "根据自然语言线索获取组织 ID",
                 "为组织详情、成员入组织、组织层级查询提供 org_id",
@@ -636,7 +653,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "研发部对应哪个组织 ID？",
                 "Engineering 这个组织的 ID 是多少？",
             ],
-            output_description="返回 status、org_id、matched_org、candidates，用于后续步骤继续执行。",
+            output_description="默认 content 为可读文本；response_format=json 时 content 为 membership.directory_lookup.v1 JSON（kind、query、status、message，唯一时 id/match，多匹配时 candidates）；data 保留相同结果。",
             tags=["membership", "org", "id_resolution", "lookup", "task_tool"],
             input_schema={
                 "type": "object",
@@ -684,7 +701,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="get_org",
             description="Get details of a specific organization unit by organization ID or by query such as name or code",
-            semantic_description="获取组织详细信息。支持直接给 org_id，也支持根据组织名称或编码先自动解析组织再查详情。",
+            semantic_description="获取组织详细信息。支持直接给 org_id，也支持根据组织名称或编码先自动解析组织再查详情。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 ID优先；query解析仅依赖当前组织列表一页，重名或未命中不能证明全租户唯一或不存在。",
             use_cases=[
                 "显示组织详细信息",
                 "根据组织名称查看组织档案",
@@ -696,6 +713,7 @@ class MembershipMCPServer(BaseMCPServer):
             output_description="返回组织详细信息，并包含 resolved_org_id、resolved_org 等解析结果。",
             tags=["membership", "org", "profile", "lookup", "task_tool"],
             input_schema={
+                "anyOf": [{"required": ["org_id"]}, {"required": ["query"]}],
                 "type": "object",
                 "properties": {
                     "org_id": {
@@ -723,7 +741,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="create_org",
             description="Create a new organization unit",
-            semantic_description="创建新的组织单元，可用于公司、部门、团队、项目组等组织结构维护。",
+            semantic_description="创建新的组织单元，可用于公司、部门、团队、项目组等组织结构维护。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 创建前完整读目录；同父级同名且属性完全一致时复用，相似名称需确认。valid_until当前不支持；不能把它当已建立到期控制。",
             use_cases=[
                 "新增部门或团队",
                 "创建临时项目组",
@@ -733,7 +751,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "创建一个叫 Engineering Platform 的团队",
                 "在研发中心下面新增测试部",
             ],
-            output_description="返回新建组织信息，通常包含 id、name、type、parent_id、description、is_temporary。",
+            output_description="返回新建或完全匹配而复用的原始组织对象；不额外注入 created/reused 标记；创建请求成功仍须独立核验资料。",
             tags=["membership", "org", "create", "management", "task_tool"],
             input_schema={
                 "type": "object",
@@ -763,7 +781,7 @@ class MembershipMCPServer(BaseMCPServer):
                     "valid_until": {
                         "type": "string",
                         "format": "date-time",
-                        "description": "Expiration date for temporary units (optional)"
+                        "description": "Unsupported by the current Membership create API; requests with this field are rejected"
                     },
                     "force_create": {
                         "type": "boolean",
@@ -787,7 +805,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="lookup_resource",
             description="Resolve a resource ID from resource details such as name or system code",
-            semantic_description="根据资源名称、系统代码、描述或类型解析唯一资源 ID。可直接接收完整资源数组，也可内部自动查询资源列表。",
+            semantic_description="根据资源名称、系统代码、描述或类型解析唯一资源 ID。可直接接收完整资源数组，也可内部自动查询资源列表。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 仅对传入数组或资源列表第一页（最多100条）匹配；unique/none 仅针对该候选集，不保证全租户唯一或不存在。",
             use_cases=[
                 "根据自然语言线索获取资源 ID",
                 "为授权、权限检查和资源详情查询提供 resource_id",
@@ -839,7 +857,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="get_subject_permissions",
             description="Get permissions directly assigned to a subject such as a member or role",
-            semantic_description="获取主体自身被授予的权限。member 返回 direct permissions，role 返回 role 自身权限；org 由于公开 API 缺失会返回限制说明。",
+            semantic_description="获取主体自身被授予的权限。member 返回 direct permissions，role 返回 role 自身权限；org 由于公开 API 缺失会返回限制说明。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 返回直接授权记录；org 主体查询不受当前实现支持，返回 limitations，不计算最终有效权限。",
             use_cases=[
                 "查看成员自身直接权限",
                 "查看角色自身权限",
@@ -852,6 +870,7 @@ class MembershipMCPServer(BaseMCPServer):
             output_description="返回 subject_type、subject_id、permissions，以及可选 limitations。",
             tags=["membership", "permission", "subject", "task_tool"],
             input_schema={
+                "anyOf": [{"required": ["subject_id"]}, {"required": ["query"]}],
                 "type": "object",
                 "properties": {
                     "subject_type": {
@@ -887,19 +906,20 @@ class MembershipMCPServer(BaseMCPServer):
 
         self.register_tool(Tool(
             name="get_member_effective_permissions",
-            description="Get a member's effective permissions by combining direct member permissions, role permissions, and organizational context",
-            semantic_description="汇总成员的有效权限。会解析 member、自身直接权限、角色权限、所属组织和上级组织上下文；若 org 权限公开 API 不可用，会明确返回限制说明而不伪造结果。",
+            description="Read member and role grant records; effective authorization is not evaluated.",
+            semantic_description="读取成员及角色的授权记录，不计算有效权限或最终允许/拒绝。未筛除到期分配、到期授权及停用角色，不包含组织主体授权；不能据此断言成员可以访问某项资源。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 工具名称保留，但仅聚合授权记录；不计算允许/拒绝。org_id只过滤角色所属组织，不限制最终鉴权范围。",
             use_cases=[
                 "查看成员有哪些访问权",
-                "分析成员为什么能访问某个资源",
+                "查看授权配置记录及有效权限核验限制",
             ],
             natural_language_examples=[
                 "王维宏有哪些访问权？",
                 "admin 的有效权限是什么？",
             ],
-            output_description="返回 member、direct_permissions、role_permissions、effective_permissions、member_roles、member_orgs、ancestor_orgs，以及 limitations。",
-            tags=["membership", "member", "permission", "effective_permission", "task_tool"],
+            output_description="返回 member、member_id、direct_permissions、role_permissions 和 limitations；effective_permissions=null、effective_permissions_verified=false 表示未计算有效权限。",
+            tags=["membership", "member", "permission", "read", "task_tool"],
             input_schema={
+                "anyOf": [{"required": ["member_id"]}, {"required": ["query"]}],
                 "type": "object",
                 "properties": {
                     "member_id": {
@@ -912,7 +932,7 @@ class MembershipMCPServer(BaseMCPServer):
                     },
                     "org_id": {
                         "type": "integer",
-                        "description": "Optional org scope for member permission API"
+                        "description": "Filter role grants by role organization only; direct member grants are not filtered"
                     },
                     "auth_token": {
                         "type": "string",
@@ -930,7 +950,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="get_member_roles",
             description="Get all roles assigned to a member by member ID or by member query",
-            semantic_description="获取成员拥有的所有角色。支持 member_id，也支持按用户名、姓名、邮箱等 query 自动解析成员后查询角色。",
+            semantic_description="获取成员拥有的所有角色。支持 member_id，也支持按用户名、姓名、邮箱等 query 自动解析成员后查询角色。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "查看成员属于哪些角色",
                 "查询用户拥有哪些岗位/角色",
@@ -944,6 +964,7 @@ class MembershipMCPServer(BaseMCPServer):
             output_description="返回 member_id、resolved_member、roles、raw。roles 中通常包含 role 对象、org_id、granted_at、granted_by。",
             tags=["membership", "member", "role", "lookup", "task_tool"],
             input_schema={
+                "anyOf": [{"required": ["member_id"]}, {"required": ["query"]}],
                 "type": "object",
                 "properties": {
                     "member_id": {
@@ -974,7 +995,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="create_resource",
             description="Create a new resource",
-            semantic_description="创建资源，用于后续权限点和访问控制。适合先创建 application/system 下的 function 或 data 资源。",
+            semantic_description="创建资源，用于后续权限点和访问控制。适合先创建 application/system 下的 function 或 data 资源。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "创建应用资源",
                 "为授权准备新的资源对象",
@@ -983,7 +1004,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "创建 APP 系统下的 HOST_LOGIN 资源",
                 "新增一个 data 类型资源",
             ],
-            output_description="返回创建后的资源对象，常见字段包括 id、system_code、name、type、access_mode。",
+            output_description="返回原始 Resource 响应；创建资源本身不向成员或角色授予访问权限。",
             tags=["membership", "resource", "create", "task_tool"],
             input_schema={
                 "type": "object",
@@ -1029,7 +1050,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="update_org",
             description="Update an organization unit",
-            semantic_description="更新组织单元的基本资料，如名称、描述、临时属性或有效期。",
+            semantic_description="更新组织单元的基本资料，如名称、描述、临时属性或有效期。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 实际发送 PATCH /v2/orgs/{id}；valid_until映射validUntil，当前后端是否持久化需按OpenAPI实现限制核对，不承诺到期生效。",
             use_cases=[
                 "修改组织名称",
                 "更新组织描述",
@@ -1083,7 +1104,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="delete_org",
             description="Delete/archive an organization unit",
-            semantic_description="删除或归档组织单元。用于清理错误创建或停用的组织结构节点，属于管理类高风险操作。",
+            semantic_description="删除或归档组织单元。用于清理错误创建或停用的组织结构节点，属于管理类高风险操作。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "删除错误创建的组织",
                 "归档不再使用的临时组织",
@@ -1119,7 +1140,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="assign_member_to_org",
             description="Assign a member to an organization unit by IDs or by member/org query",
-            semantic_description="将成员加入组织。支持直接传 member_id/org_id，也支持按成员名称和组织名称自动解析后完成关联。",
+            semantic_description="将成员加入组织。支持直接传 member_id/org_id，也支持按成员名称和组织名称自动解析后完成关联。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 只建立成员组织归属，未显式设置类型时使用API默认secondary；不授予资源访问权，也不建立部门范围鉴权隔离。",
             use_cases=[
                 "把成员加入组织",
                 "根据自然语言指定成员和组织完成关联",
@@ -1131,6 +1152,7 @@ class MembershipMCPServer(BaseMCPServer):
             output_description="返回 member_id、org_id、resolved_member、resolved_org 以及关联结果。",
             tags=["membership", "member", "org", "assignment", "task_tool"],
             input_schema={
+                "allOf": [{"anyOf": [{"required": ["member_id"]}, {"required": ["member_query"]}]}, {"anyOf": [{"required": ["org_id"]}, {"required": ["org_query"]}]}],
                 "type": "object",
                 "properties": {
                     "member_id": {
@@ -1166,7 +1188,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="get_member_orgs",
             description="Get all organizations a member belongs to",
-            semantic_description="查询成员所属的全部组织。常用于分析成员所在部门、计算成员继承权限、继续查询组织层级。",
+            semantic_description="查询成员所属的全部组织。常用于分析成员所在部门、计算成员继承权限、继续查询组织层级。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "查看成员所在组织",
                 "为权限分析获取组织上下文",
@@ -1176,8 +1198,8 @@ class MembershipMCPServer(BaseMCPServer):
                 "wangwh 属于哪些组织？",
                 "显示成员 19 的所属部门",
             ],
-            output_description="返回成员组织列表，通常包含 org_id、name、type、parent_id，以及成员与组织关联信息。",
-            tags=["membership", "member", "org", "relation", "task_tool"],
+            output_description="返回原始响应；当前 API 为 data 数组和 member_id，数组项包含 org_id 等归属字段，不是独立组织详情数组。",
+            tags=["membership", "member", "org", "relation", "read", "task_tool"],
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1203,7 +1225,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="remove_member_from_org",
             description="Remove a member from an organization unit",
-            semantic_description="将成员从指定组织中移除。用于组织调整、离岗或撤销成员与组织的关联。",
+            semantic_description="将成员从指定组织中移除。用于组织调整、离岗或撤销成员与组织的关联。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=[
                 "把成员移出部门",
                 "撤销成员所属组织关系",
@@ -1243,7 +1265,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="get_org_hierarchy",
             description="Get the hierarchical relationships (ancestors/descendants) of an organization unit",
-            semantic_description="查询组织层级关系，包括上级组织、下级组织或双向层级。用于组织树分析和权限继承分析。",
+            semantic_description="查询组织层级关系，包括上级组织、下级组织或双向层级。用于组织树分析和权限继承分析。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 在本次读取的组织列表上构造祖先/后代；仅取一页，不保证完整层级。direction非法或max_depth越界时回退both/5。",
             use_cases=[
                 "查看组织上下级关系",
                 "分析组织树",
@@ -1253,7 +1275,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "显示研发部的上级和下级组织",
                 "Engineering 的组织层级是什么？",
             ],
-            output_description="返回层级结构数据，通常包含 org_id、ancestors、descendants、depth 或相关层级节点数组。",
+            output_description="返回本次读取目录计算出的层级数据；当前仅读取组织列表一页，结果可能不完整，不能据此证明目标不存在或完整公司结构。",
             tags=["membership", "org", "hierarchy", "relation", "task_tool"],
             input_schema={
                 "type": "object",
@@ -1292,7 +1314,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="render_org_chart",
             description="Render an organization's structure as Mermaid graph markdown for chat display",
-            semantic_description="将当前租户或指定根组织的组织结构渲染成 Mermaid 图，适合在 AI 助手对话中直接展示组织树。",
+            semantic_description="将当前租户或指定根组织的组织结构渲染成 Mermaid 图，适合在 AI 助手对话中直接展示组织树。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 只生成Mermaid文本，不创建或调整组织；受读取目录及max_nodes显示限制，图不是完整性或权限证明。",
             use_cases=[
                 "显示整个租户的组织结构图",
                 "查看某个组织节点下面的树形结构",
@@ -1351,7 +1373,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="submit_audit_event",
             description="Submit a single audit event to the membership audit service",
-            semantic_description="向审计服务提交单条审计事件。适用于记录登录、系统操作、API 调用、数据变更等行为。",
+            semantic_description="向审计服务提交单条审计事件。适用于记录登录、系统操作、API 调用、数据变更等行为。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 会尝试写审计事件，也可能因缺少可用审计身份而跳过；不得把成功包装视为持久成功。",
             use_cases=[
                 "记录单条审计日志",
                 "MCP 或系统调用后补充审计事件",
@@ -1361,7 +1383,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "提交一条用户登录审计日志",
                 "记录一次 MCP 客户端连接事件",
             ],
-            output_description="返回审计写入结果，通常包含事件接收状态、事件标识或后端确认信息。",
+            output_description="返回后端写入响应，或 skipped=true/reason；即使 ToolResult 成功，skipped 仍表示未写入审计事件，不能当作已持久化。",
             tags=["membership", "audit", "logging", "write", "task_tool"],
             input_schema={
                 "type": "object",
@@ -1434,7 +1456,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="submit_audit_events_batch",
             description="Submit multiple audit events to the membership audit service",
-            semantic_description="批量提交多条审计事件。适用于批处理同步、日志回灌或一次性补录多条操作轨迹。",
+            semantic_description="批量提交多条审计事件。适用于批处理同步、日志回灌或一次性补录多条操作轨迹。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 会尝试批量写审计事件，也可能因身份失败而跳过；须检查skipped及后端结果。",
             use_cases=[
                 "批量写入审计日志",
                 "同步历史操作事件",
@@ -1444,7 +1466,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "批量提交这 10 条审计事件",
                 "把这些 API 调用记录写入审计系统",
             ],
-            output_description="返回批量写入结果，通常包含接收数量、成功数量、失败项或后端确认信息。",
+            output_description="返回后端批量响应，或 skipped=true/reason/count；skipped 不是批量写入成功。",
             tags=["membership", "audit", "logging", "batch", "task_tool"],
             input_schema={
                 "type": "object",
@@ -1497,7 +1519,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="manage_tenant",
             description="Root tenant administration task tool for tenant lifecycle and tenant-member management",
-            semantic_description="面向 root/admin 的租户管理任务工具。统一处理租户列表、详情、创建、更新、启用、停用、初始化，以及成员加入或移出租户等系统管理操作。",
+            semantic_description="面向 root/admin 的租户管理任务工具。统一处理租户列表、详情、创建、更新、启用、停用、初始化，以及成员加入或移出租户等系统管理操作。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 包含租户创建、启停、初始化及成员关联写入；租户管理由root服务端授权，不得用tenant_id头伪装root。",
             use_cases=["创建租户", "初始化租户", "启用或停用租户", "把成员加入或移出租户", "检查多租户一致性和统计信息"],
             natural_language_examples=["创建一个新的租户 Acme", "初始化租户 33", "把成员 15 加入租户 33", "检查当前系统的租户一致性"],
             output_description="根据 action 返回租户列表、租户详情、初始化结果、租户成员操作结果、统计信息或一致性检查结果。",
@@ -1526,7 +1548,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="manage_agent",
             description="Root/admin task tool for agent inventory, credentials, policy, and execution logs",
-            semantic_description="面向 root/admin 的 Agent 管理任务工具。统一处理 Agent 列表、凭证查看与创建、策略查看与更新，以及运行日志查询。",
+            semantic_description="面向 root/admin 的 Agent 管理任务工具。统一处理 Agent 列表、凭证查看与创建、策略查看与更新，以及运行日志查询。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 策略更新是全量写入而非局部合并；空toolsAllowed/dataScopes在当前检查服务中表示允许全部，保存策略不证明执行器已实施该策略。按action读取Agent/凭据/策略/日志，或创建凭据、修改策略；各动作的管理权限及目标虚拟成员归属由后端校验，owner本身不是管理授权。凭据CRUD不等于认证交换已接通。",
             use_cases=["查看所有 Agent", "给 Agent 创建凭证", "检查或更新 Agent policy", "查看 Agent 运行日志"],
             natural_language_examples=["列出所有 llm agents", "给 agent 12 创建 api_key 凭证", "查看 agent 12 的策略", "查询 agent 12 最近的执行日志"],
             output_description="根据 action 返回 agent 列表、凭证信息、策略对象、更新结果或日志列表。",
@@ -1561,7 +1583,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="manage_settings",
             description="Root/admin task tool for global or org-level settings management",
-            semantic_description="面向 root/admin 的系统配置管理任务工具。统一处理配置列表、单项读取、添加或更新配置、删除配置。",
+            semantic_description="面向 root/admin 的系统配置管理任务工具。统一处理配置列表、单项读取、添加或更新配置、删除配置。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 按action查询或写入/删除系统及组织配置；不是普通成员资料操作，权限按后端对应配置端点检查。",
             use_cases=["查看全局配置", "查询某个 org 的配置项", "更新系统设置", "删除指定配置"],
             natural_language_examples=["列出全局 settings", "查看 org 0 的 llm.default_provider 配置", "把 org 0 的某个 key 改成新值", "删除 org 12 的某个设置"],
             output_description="根据 action 返回 settings 列表、单项配置对象、写入结果或删除结果。",
@@ -1584,7 +1606,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="query_audit_logs",
             description="Root/admin task tool for querying audit logs with common filters",
-            semantic_description="面向 root/admin 的审计日志查询任务工具。支持按时间范围、操作者、动作类型和目标类型检索审计记录。",
+            semantic_description="面向 root/admin 的审计日志查询任务工具。支持按时间范围、操作者、动作类型和目标类型检索审计记录。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["排查系统操作历史", "查询某成员的管理动作", "按时间窗口检查安全审计事件"],
             natural_language_examples=["查询今天的审计日志", "查看 operator 19 的所有管理操作", "列出 target_type 为 member 的审计记录"],
             output_description="返回审计日志数组和分页信息，日志包含 operator_id、action_type、target_type、before_data、after_data、created_at 等字段。",
@@ -1607,22 +1629,20 @@ class MembershipMCPServer(BaseMCPServer):
 
         self.register_tool(Tool(
             name="manage_auth_session",
-            description="Admin/session task tool for login, token issuing, OTP flow, auto-login, token refresh, and authz checks",
-            semantic_description="认证与会话管理任务工具。支持密码登录、令牌签发、OTP 请求与登录、自动登录、刷新 access token，以及 resource/action 级鉴权检查。适合管理员或系统集成场景，不应作为普通查询工具默认使用。",
-            use_cases=["登录获取 access token", "给 agent 或集成签发 token", "发起 OTP 登录流程", "刷新 access token", "检查某资源动作是否允许"],
-            natural_language_examples=["用用户名密码登录", "给这个 client 签发 access token", "请求 admin@example.com 的登录 OTP", "刷新当前 access token", "检查某成员是否允许访问某资源"],
+            description="Session tool for credential-based login, OTP, refresh-token exchange and authz checks",
+            semantic_description="当前token端点只支持refresh_token。issue_token仅作为这一刷新操作的旧名称，不能用password或client_credentials签发令牌；refresh_token动作必须提供refresh_token凭据。认证与会话管理任务工具。支持密码登录、OTP 请求与登录、自动登录、使用刷新凭据刷新 access token，以及 resource/action 级鉴权检查。适合管理员或系统集成场景，不应作为普通查询工具默认使用。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 混合工具：login/token/OTP/refresh会签发或改变会话，check_authz仅检查给定resource/action；不因包含check动作就把整个工具标为只读。",
+            use_cases=["登录获取 access token", "使用已有刷新凭据刷新会话", "发起 OTP 登录流程", "刷新 access token", "检查某资源动作是否允许"],
+            natural_language_examples=["用用户名密码登录", "使用已有 refresh_token 获取新的 access_token", "请求 admin@example.com 的登录 OTP", "刷新当前 access token", "检查某成员是否允许访问某资源"],
             output_description="根据 action 返回 access_token、refresh_token、otp_token、expires_in、member_id、allowed 或错误信息。",
             tags=["membership", "auth", "session", "admin", "sensitive_tool", "task_tool"],
             input_schema={
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["issue_token", "login", "request_otp", "otp_login", "auto_login", "refresh_token", "check_authz"], "description": "Authentication/session action"},
-                    "grant_type": {"type": "string", "enum": ["password", "client_credentials", "refresh_token"], "description": "Grant type for issue_token"},
+                    "grant_type": {"type": "string", "enum": ["refresh_token"], "description": "Only refresh_token is supported; required for the legacy issue_token action"},
                     "username": {"type": "string", "description": "Username for login or password grant"},
                     "password": {"type": "string", "description": "Password for login or password grant"},
                     "device_id": {"type": "string", "description": "Device ID for login or auto-login"},
-                    "client_id": {"type": "string", "description": "Client ID for client_credentials grant"},
-                    "client_secret": {"type": "string", "description": "Client secret for client_credentials grant"},
                     "refresh_token": {"type": "string", "description": "Refresh token for issue_token(refresh_token)"},
                     "contact": {"type": "string", "description": "Phone number or email for OTP"},
                     "channel": {"type": "string", "enum": ["SMS", "EMAIL"], "description": "OTP delivery channel"},
@@ -1655,23 +1675,19 @@ class MembershipMCPServer(BaseMCPServer):
         }
         provider_props = {
             "name": {"type": "string", "description": "Provider unique name"},
-            "type": {"type": "string", "description": "Provider type, e.g. openai, qwen, ollama"},
+            "type": {"type": "string", "description": "Provider protocol type; current API default is openai_compatible, not a promise of native vendor-specific protocols"},
             "baseUrl": {"type": "string", "description": "OpenAI-compatible API base URL"},
             "model": {"type": "string", "description": "Default model name"},
-            "apiKeyRef": {"type": "string", "description": "Environment variable reference for the API key, e.g. QWEN_API_KEY"},
-            "apiKey": {"type": "string", "description": "Direct API key value when the Membership API accepts it; prefer apiKeyRef for safer configuration"},
+            "apiKey": {"type": "string", "description": "Provider API secret; responses may mask it and diagnostics must not expose it"},
             "enabled": {"type": "boolean", "description": "Whether this provider is enabled", "default": True},
             "active": {"type": "boolean", "description": "Whether this provider is the active/default provider", "default": False},
             "priority": {"type": "integer", "description": "Provider priority, smaller usually means higher priority", "default": 1},
             "timeout": {"type": "integer", "description": "Timeout in seconds", "default": 30},
             "temperature": {"type": "number", "description": "Default temperature", "default": 0.7},
             "maxTokens": {"type": "integer", "description": "Default max tokens", "default": 2048},
-            "topP": {"type": "number", "description": "Default top_p", "default": 1.0},
-            "costPer1kTokens": {"type": "number", "description": "Estimated cost per 1k tokens", "default": 0.001},
             "capabilities": {"type": "array", "items": {"type": "string"}, "description": "Capability tags, e.g. chat, embedding, vision"},
             "contextWindow": {"type": "integer", "description": "Context window size", "default": 4096},
             "supportsMultimodal": {"type": "boolean", "description": "Whether multimodal inputs are supported", "default": False},
-            "supportedFormats": {"type": "array", "items": {"type": "string"}, "description": "Supported input formats"},
             "embeddingDimensions": {"type": "integer", "description": "Embedding dimensions when this provider supports embeddings"},
             "metadata": {"type": "object", "description": "Provider metadata"}
         }
@@ -1679,7 +1695,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="list_llm_providers",
             description="List all LLM providers managed by Membership",
-            semantic_description="列出 Membership 统一管理的 LLM Provider 配置，用于查看可用模型提供方、模型、能力、启停状态和优先级。",
+            semantic_description="列出 Membership 统一管理的 LLM Provider 配置，用于查看可用模型提供方、模型、能力、启停状态和优先级。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["查看所有 LLM providers", "检查可用模型配置", "查看 DocIntel 可用的 LLM 提供方"],
             natural_language_examples=["列出所有 LLM providers", "有哪些模型提供商？", "show llm providers"],
             output_description="返回 providers 数组，包含 name、type、baseUrl、model、enabled、active、priority、capabilities 等字段。",
@@ -1691,10 +1707,10 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="get_llm_provider",
             description="Get a specific LLM provider by name",
-            semantic_description="按 Provider 名称查询单个 LLM Provider 配置详情。",
+            semantic_description="按 Provider 名称查询单个 LLM Provider 配置详情。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["查看指定 LLM provider", "检查某个模型提供方配置"],
             natural_language_examples=["查看 qwen provider", "get llm provider deepseek"],
-            output_description="返回指定 Provider 的完整配置。",
+            output_description="返回后端 Provider 配置响应，字段及敏感值的可见性由服务端决定；不得假设包含可用明文密钥。",
             tags=["membership", "llm", "provider", "profile", "task_tool"],
             input_schema={
                 "type": "object",
@@ -1707,10 +1723,10 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="create_llm_provider",
             description="Create an LLM provider",
-            semantic_description="创建新的 LLM Provider 配置，写入 Membership 共享 MongoDB 的 llm_providers 集合。",
+            semantic_description="创建新的 LLM Provider 配置，写入 Membership 共享 MongoDB 的 llm_providers 集合。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["新增 LLM provider", "配置新的模型提供商", "添加 OpenAI-compatible LLM"],
             natural_language_examples=["创建一个 qwen LLM provider", "add an OpenAI compatible provider"],
-            output_description="返回创建后的 Provider 配置。",
+            output_description="返回success和provider；provider为后端保存后的配置投影，不是直接根对象。",
             tags=["membership", "llm", "provider", "create", "task_tool"],
             input_schema={
                 "type": "object",
@@ -1723,10 +1739,10 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="update_llm_provider",
             description="Update an LLM provider",
-            semantic_description="更新指定 LLM Provider 配置。name 用于路径定位，其余字段作为配置内容发送。",
+            semantic_description="替换指定 LLM Provider 配置（PUT，不是局部合并）。name 用于路径定位；省略字段可能清空或恢复后端默认值。应先读取现有配置并保留全部需保留字段；当前工具仅支持input_schema列出的字段，不覆盖所有Provider扩展字段。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["更新 LLM provider", "修改模型名称/baseUrl/能力/优先级"],
             natural_language_examples=["把 qwen provider 的 model 改成 qwen-plus", "update deepseek provider"],
-            output_description="返回更新后的 Provider 配置。",
+            output_description="返回success和provider；PUT可能替换未提供的配置，不是局部合并。",
             tags=["membership", "llm", "provider", "update", "task_tool"],
             input_schema={
                 "type": "object",
@@ -1739,7 +1755,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="delete_llm_provider",
             description="Delete an LLM provider by name",
-            semantic_description="删除指定名称的 LLM Provider 配置。",
+            semantic_description="删除指定名称的 LLM Provider 配置。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["删除 LLM provider", "移除模型提供方配置"],
             natural_language_examples=["删除 qwen provider", "remove llm provider deepseek"],
             output_description="返回 deleted Provider 名称。",
@@ -1755,7 +1771,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="set_llm_provider_enabled",
             description="Enable or disable an LLM provider",
-            semantic_description="启用或禁用指定 LLM Provider。",
+            semantic_description="启用或禁用指定 LLM Provider。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["启用 LLM provider", "禁用某个模型提供商"],
             natural_language_examples=["禁用 qwen provider", "enable llm provider deepseek"],
             output_description="返回 name 和 enabled 状态。",
@@ -1771,7 +1787,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="set_active_llm_provider",
             description="Set an LLM provider as the active/default provider",
-            semantic_description="将指定 LLM Provider 设置为当前租户默认/active Provider。",
+            semantic_description="将指定 LLM Provider 设置为当前租户默认/active Provider。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["设置默认 LLM provider", "切换当前活动模型提供方"],
             natural_language_examples=["把 qwen 设置为默认 LLM provider", "set deepseek as active provider"],
             output_description="返回 success 和 active Provider 名称。",
@@ -1791,7 +1807,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="list_llm_usage_configs",
             description="List all LLM usage configurations",
-            semantic_description="列出当前租户的 LLM 用途配置，例如 translation、docintel.chat、docintel.embedding、docintel.extraction 使用哪些 Provider。",
+            semantic_description="列出当前租户的 LLM 用途配置，例如 translation、docintel.chat、docintel.embedding、docintel.extraction 使用哪些 Provider。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["查看 LLM 用途配置", "检查 DocIntel chat/embedding 使用哪个 provider"],
             natural_language_examples=["列出 LLM usage configs", "DocIntel chat 用哪个 provider？"],
             output_description="返回 configs 数组和 total。",
@@ -1803,7 +1819,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="upsert_llm_usage_config",
             description="Create or update an LLM usage configuration",
-            semantic_description="为指定用途保存 LLM Provider 配置。providerNames 是有序列表，第一个为主 provider，后续为 fallback。",
+            semantic_description="为指定用途保存 LLM Provider 配置。providerNames 是旧式有序名称列表；本工具不支持providerReferences，不能用旧请求覆盖已有系统引用配置。embedding主提供方受现有索引兼容性检查限制，语音用途不得开启环境回退。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["配置 DocIntel chat 的 provider", "配置 embedding provider", "设置 translation fallback providers"],
             natural_language_examples=["把 docintel.chat 配置为 qwen, deepseek", "set embedding providers to qwen-embedding"],
             output_description="返回 success 和 config。",
@@ -1825,8 +1841,8 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="delete_llm_usage_config",
             description="Delete an LLM usage configuration",
-            semantic_description="删除指定用途的 LLM 配置，之后将回退到环境变量配置。",
-            use_cases=["删除某个 LLM 用途配置", "恢复到环境变量 LLM 配置"],
+            semantic_description="删除指定用途的 LLM 配置；之后按该用途的默认解析策略重新选择，不保证回退环境变量，语音用途禁止环境回退。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
+            use_cases=["删除某个 LLM 用途配置", "清除用途配置并按默认策略重新解析"],
             natural_language_examples=["删除 docintel.chat 的 LLM 配置", "remove translation usage config"],
             output_description="返回 success 和 deleted purpose。",
             tags=["membership", "llm", "usage_config", "delete", "task_tool"],
@@ -1841,7 +1857,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="resolve_llm_usage_config",
             description="Preview resolved providers for an LLM usage purpose",
-            semantic_description="预览指定用途实际解析出的 LLM Provider 列表，包括 MongoDB 配置和 .env fallback。",
+            semantic_description="预览指定用途实际解析出的 LLM Provider 列表，包括 MongoDB 配置和 .env fallback。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
             use_cases=["查看 DocIntel chat 实际会用哪些 provider", "检查 embedding provider 解析结果"],
             natural_language_examples=["解析 docintel.chat 的 provider", "which providers are used for docintel.embedding?"],
             output_description="返回 purpose、count、providers，providers 包含 name、model、baseUrl、source。",
@@ -1879,11 +1895,11 @@ class MembershipMCPServer(BaseMCPServer):
             params = {
                 "query": {
                     "page": max(1, page),
-                    "limit": max(1, min(100, limit))
+                    "page_size": max(1, min(100, limit))
                 }
             }
             if search:
-                params["query"]["search"] = search
+                params["query"]["keyword"] = search
 
             response = await self.http_client.execute(
                 command="GET /v2/members",
@@ -1911,12 +1927,9 @@ class MembershipMCPServer(BaseMCPServer):
                 content=content,
                 data=response
             )
-        except Exception as e:
-            logger.error(f"Error listing members: {e}")
-            return ToolResult.error(
-                content=f"Failed to list members: {str(e)}",
-                error_code="LIST_MEMBERS_FAILED"
-            )
+        except Exception as error:
+            logger.error("Member listing failed")
+            return membership_failure(error, 'LIST_MEMBERS_FAILED')
 
     def _normalize_member_lookup_value(self, value: Any) -> str:
         return str(value or "").strip().casefold()
@@ -1988,14 +2001,7 @@ class MembershipMCPServer(BaseMCPServer):
         if not role_query:
             raise ValueError("Either role_id or role_query is required")
 
-        response = await self.http_client.execute(
-            command="GET /v2/roles",
-            params={"query": {"page": 1, "limit": 100, "search": role_query}},
-            auth_token=self._execution_token(auth_token),
-            tenant_id=self._execution_tenant(tenant_id),
-        )
-        roles = response.get("data", response.get("roles", []))
-        candidates = [item for item in roles if isinstance(item, dict)]
+        candidates = await self._read_directory('role', role_query, auth_token, tenant_id)
         matches = self._resolve_generic_matches(candidates, role_query, ["name", "code", "description"])
         if len(matches) == 1:
             role = matches[0]
@@ -2058,14 +2064,7 @@ class MembershipMCPServer(BaseMCPServer):
         if not query:
             raise ValueError("Either org_id or query is required")
 
-        response = await self.http_client.execute(
-            command="GET /v2/orgs",
-            params={"query": {"page": 1, "limit": 100, "search": query}},
-            auth_token=self._execution_token(auth_token),
-            tenant_id=self._execution_tenant(tenant_id),
-        )
-        orgs = response.get("data", response.get("orgs", []))
-        candidates = [item for item in orgs if isinstance(item, dict)]
+        candidates = await self._read_directory('org', query, auth_token, tenant_id)
         matches = self._resolve_generic_matches(candidates, query, ["name", "code", "type"])
         if len(matches) == 1:
             org = matches[0]
@@ -2076,59 +2075,6 @@ class MembershipMCPServer(BaseMCPServer):
         if not matches:
             raise ValueError(f"No organization matched query '{query}'")
         raise ValueError(f"Multiple organizations matched query '{query}'")
-
-    async def _resolve_member_with_llm(
-        self,
-        members: List[Dict[str, Any]],
-        query: str,
-        match_fields: List[str],
-    ) -> Optional[Dict[str, Any]]:
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are given a list of member objects. "
-                    "Identify the single best match for the requested member query. "
-                    "Return only JSON with keys status, member_id, username, fullName, reason. "
-                    "Allowed status values: unique, not_found, multiple. "
-                    "Only return unique if the evidence is strong."
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"Query: {query}\n"
-                    f"Match fields: {json.dumps(match_fields, ensure_ascii=False)}\n"
-                    f"Members:\n{json.dumps(members, ensure_ascii=False, indent=2)}"
-                ),
-            },
-        ]
-
-        try:
-            raw = await llm_client.generate_response(
-                messages=messages,
-                temperature=0.0,
-                response_format={"type": "json_object"},
-                max_tokens=600,
-            )
-            parsed = json.loads(raw)
-            if parsed.get("status") != "unique":
-                return None
-            member_id = parsed.get("member_id")
-            if member_id is None:
-                return None
-            normalized_member_id = str(member_id)
-            for member in members:
-                if str(member.get("id")) == normalized_member_id:
-                    return {
-                        "member_id": member.get("id"),
-                        "matched_member": member,
-                        "reason": parsed.get("reason", "matched via llm"),
-                        "match_method": "llm",
-                    }
-        except Exception as exc:
-            logger.warning("LLM member resolution fallback failed: %s", exc)
-        return None
 
     async def get_member_id(
         self,
@@ -2149,7 +2095,7 @@ class MembershipMCPServer(BaseMCPServer):
             fields = match_fields or ["username", "fullName", "email", "nickname", "alias", "name"]
 
             candidate_members = members
-            if not candidate_members:
+            if candidate_members is None:
                 effective_token = self._execution_token(auth_token)
                 effective_tenant = self._execution_tenant(tenant_id)
                 if not effective_token:
@@ -2157,13 +2103,9 @@ class MembershipMCPServer(BaseMCPServer):
                         content="Authentication required to fetch members for member ID resolution.",
                         error_code="AUTH_REQUIRED",
                     )
-                response = await self.http_client.execute(
-                    command="GET /v2/members",
-                    params={"query": {"page": 1, "limit": 100}},
-                    auth_token=effective_token,
-                    tenant_id=effective_tenant,
-                )
-                candidate_members = response.get("data", [])
+                candidate_members = await read_directory(self.http_client, 'GET /v2/members',
+                    effective_token, effective_tenant, max_pages=self._DIRECTORY_MAX_PAGES,
+                    page_size=self._DIRECTORY_PAGE_SIZE)
 
             candidate_members = [item for item in (candidate_members or []) if isinstance(item, dict)]
             matches = self._resolve_member_matches(candidate_members, query, fields)
@@ -2182,16 +2124,6 @@ class MembershipMCPServer(BaseMCPServer):
                     content=f"Resolved member '{query}' to ID {member.get('id')}",
                     data=result,
                 )
-
-            if not matches and candidate_members:
-                llm_result = await self._resolve_member_with_llm(candidate_members, query, fields)
-                if llm_result:
-                    llm_result["status"] = "unique"
-                    llm_result["query"] = query
-                    return ToolResult.success(
-                        content=f"Resolved member '{query}' to ID {llm_result['member_id']}",
-                        data=llm_result,
-                    )
 
             if not matches:
                 return ToolResult.error(
@@ -2212,12 +2144,13 @@ class MembershipMCPServer(BaseMCPServer):
                     "candidates": matches[:10],
                 },
             )
-        except Exception as e:
-            logger.error(f"Error resolving member ID for query '{query}': {e}")
-            return ToolResult.error(
-                content=f"Failed to resolve member ID: {str(e)}",
-                error_code="GET_MEMBER_ID_FAILED",
-            )
+        except DirectoryIncomplete as error:
+            result = membership_failure(error, 'INCOMPLETE_MEMBER_DIRECTORY', dispatched=False)
+            result.data['status'] = 'incomplete'
+            return result
+        except Exception as error:
+            logger.error("Member identity lookup failed")
+            return membership_failure(error, 'GET_MEMBER_ID_FAILED', dispatched=False)
 
     async def get_member(
         self,
@@ -2279,12 +2212,9 @@ class MembershipMCPServer(BaseMCPServer):
                     "resolved_member": resolved_member or member,
                 }
             )
-        except Exception as e:
-            logger.error(f"Error getting member {member_id or query}: {e}")
-            return ToolResult.error(
-                content=f"Failed to get member: {str(e)}",
-                error_code="GET_MEMBER_FAILED"
-            )
+        except Exception as error:
+            logger.error("Membership tool get_member failed")
+            return membership_failure(error, 'GET_MEMBER_FAILED', dispatched=True)
 
     # ------------------------------------------------------------------
     # Directory lookup (lookup_org / lookup_role) with a machine-readable result.
@@ -2341,32 +2271,9 @@ class MembershipMCPServer(BaseMCPServer):
         cfg = self._DIRECTORY_KINDS[kind]
         token = self._execution_token(auth_token)
         tenant = self._execution_tenant(tenant_id)
-        seen: Dict[Any, Dict[str, Any]] = {}
-        total: Optional[int] = None
-        for page in range(1, self._DIRECTORY_MAX_PAGES + 1):
-            response = await self.http_client.execute(
-                command=cfg["command"],
-                params={"query": {"page": page, "page_size": self._DIRECTORY_PAGE_SIZE, "limit": self._DIRECTORY_PAGE_SIZE,
-                                  "search": search}},
-                auth_token=token,
-                tenant_id=tenant,
-            )
-            raw = response.get("data", response.get(cfg["key"])) if isinstance(response, dict) else None
-            meta = response.get("meta") if isinstance(response, dict) else None
-            reported = meta.get("total") if isinstance(meta, dict) else None
-            if not isinstance(raw, list) or isinstance(reported, bool) or not isinstance(reported, int) or reported < 0:
-                raise DirectoryIncomplete("the list has no readable total")
-            if total is not None and reported != total:
-                raise DirectoryIncomplete("the total changed while the list was read")
-            total = reported
-            fresh = [i for i in raw if isinstance(i, dict) and i.get("id") not in seen]
-            for item in fresh:
-                seen[item.get("id")] = item
-            if len(seen) >= total:
-                return list(seen.values())
-            if not fresh:
-                raise DirectoryIncomplete("the endpoint returned nothing new before the total was reached")
-        raise DirectoryIncomplete("the page bound was reached before the total")
+        return await read_directory(self.http_client, cfg['command'], token, tenant,
+            query={'search': search}, key=cfg['key'], page_size=self._DIRECTORY_PAGE_SIZE,
+            max_pages=self._DIRECTORY_MAX_PAGES)
 
     @staticmethod
     def _directory_item_view(kind: str, item: Dict[str, Any]) -> Dict[str, Any]:
@@ -2415,10 +2322,10 @@ class MembershipMCPServer(BaseMCPServer):
             return build("error", f"INVALID_{cfg['code']}_QUERY", error="empty")
         try:
             candidates = items
-            if not candidates:
+            if candidates is None:
                 candidates = await self._read_directory(kind, text, auth_token, tenant_id)
         except DirectoryIncomplete as e:
-            logger.warning(f"Directory lookup for {kind} is incomplete: {e}")
+            logger.warning("Membership _directory_lookup_json failed error_type=%s", type(e).__name__)
             return build("error", f"LOOKUP_{cfg['code']}_INCOMPLETE", error="incomplete")
         except ValueError:
             return build("error", f"LOOKUP_{cfg['code']}_FAILED", error="unauthenticated")
@@ -2486,7 +2393,7 @@ class MembershipMCPServer(BaseMCPServer):
             fields = match_fields or ["name", "code", "description"]
 
             candidate_roles = roles
-            if not candidate_roles:
+            if candidate_roles is None:
                 effective_token = self._execution_token(auth_token)
                 effective_tenant = self._execution_tenant(tenant_id)
                 if not effective_token:
@@ -2497,7 +2404,7 @@ class MembershipMCPServer(BaseMCPServer):
                 try:
                     candidate_roles = await self._read_directory("role", query, effective_token, effective_tenant)
                 except DirectoryIncomplete as incomplete:
-                    logger.warning(f"Role lookup is incomplete: {incomplete}")
+                    logger.warning("Membership _lookup_role_text failed error_type=%s", type(incomplete).__name__)
                     return ToolResult.error(
                         content="The list of roles could not be read completely, so no answer is given",
                         error_code="LOOKUP_ROLE_INCOMPLETE",
@@ -2535,7 +2442,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data={"status": "multiple", "query": query, "candidates": matches[:10]},
             )
         except Exception as e:
-            logger.error(f"Error resolving role ID for query '{query}': {e}")
+            logger.error("Membership _lookup_role_text failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to resolve role ID: {str(e)}",
                 error_code="LOOKUP_ROLE_FAILED",
@@ -2614,70 +2521,46 @@ class MembershipMCPServer(BaseMCPServer):
                 data={"status": "multiple", "query": query, "candidates": matches[:10]},
             )
         except Exception as e:
-            logger.error(f"Error resolving resource ID for query '{query}': {e}")
+            logger.error("Membership lookup_resource failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to resolve resource ID: {str(e)}",
                 error_code="LOOKUP_RESOURCE_FAILED",
             )
 
     async def create_member(
-        self,
-        username: str,
-        email: str,
-        password: Optional[str] = None,
-        is_virtual: bool = True,
-        auth_token: Optional[str] = _UNSET,
-        tenant_id: Optional[int] = _UNSET
+        self, username: str, email: str, password: Optional[str] = None, is_virtual: bool = False,
+        auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET,
+        agent_type: Optional[str] = None, owner_member_id: Optional[int] = None,
+        full_name: Optional[str] = None, nickname: Optional[str] = None, phone: Optional[str] = None,
     ) -> ToolResult:
-        """Create a new member."""
+        dispatched = False
         try:
-            payload = {
-                "username": username,
-                "email": email,
-                "is_virtual": is_virtual
-            }
-            if password:
-                payload["password"] = password
-
-            params = {
-                "body": payload
-            }
-            response = await self.http_client.execute(
-                command="POST /v2/members",
-                params=params,
-                auth_token=self._execution_token(auth_token),
-                tenant_id=self._execution_tenant(tenant_id)
-            )
-
-            return ToolResult.success(
-                content=f"Created member {username}",
-                data=response
-            )
-        except Exception as e:
-            logger.error(f"Error creating member {username}: {e}")
-            return ToolResult.error(
-                content=f"Failed to create member: {str(e)}",
-                error_code="CREATE_MEMBER_FAILED"
-            )
+            payload = member_create_payload(username, email, password, is_virtual,
+                agent_type, owner_member_id, full_name, nickname, phone)
+            dispatched = True
+            response = await self.http_client.execute(command='POST /v2/members', params={'body': payload},
+                auth_token=self._execution_token(auth_token), tenant_id=self._execution_tenant(tenant_id))
+            return ToolResult.success(content=f"Created member {username}", data=response)
+        except Exception as error:
+            logger.error("Member creation failed")
+            return membership_failure(error, 'CREATE_MEMBER_FAILED', dispatched=dispatched)
 
     async def update_member(
         self,
         member_id: str,
-        username: Optional[str] = None,
+        full_name: Optional[str] = None,
+        nickname: Optional[str] = None,
         email: Optional[str] = None,
-        is_virtual: Optional[bool] = None,
+        phone: Optional[str] = None,
+        status: Optional[str] = None,
         auth_token: Optional[str] = _UNSET,
         tenant_id: Optional[int] = _UNSET
     ) -> ToolResult:
         """Update member information."""
         try:
-            payload = {}
-            if username:
-                payload["username"] = username
-            if email:
-                payload["email"] = email
-            if is_virtual is not None:
-                payload["is_virtual"] = is_virtual
+            payload = {key: value for key, value in (
+                ("fullName", full_name), ("nickname", nickname), ("email", email),
+                ("phone", phone), ("status", status)) if value is not None}
 
             if not payload:
                 return ToolResult.error(
@@ -2703,7 +2586,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response
             )
         except Exception as e:
-            logger.error(f"Error updating member {member_id}: {e}")
+            logger.error("Membership update_member failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to update member: {str(e)}",
                 error_code="UPDATE_MEMBER_FAILED"
@@ -2729,7 +2612,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response
             )
         except Exception as e:
-            logger.error(f"Error deleting member {member_id}: {e}")
+            logger.error("Membership delete_member failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to delete member: {str(e)}",
                 error_code="DELETE_MEMBER_FAILED"
@@ -2740,7 +2623,8 @@ class MembershipMCPServer(BaseMCPServer):
         member_id: str,
         password: str,
         auth_token: Optional[str] = _UNSET,
-        tenant_id: Optional[int] = _UNSET
+        tenant_id: Optional[int] = _UNSET,
+        current_password: Optional[str] = None,
     ) -> ToolResult:
         """Update a member's password."""
         try:
@@ -2758,6 +2642,8 @@ class MembershipMCPServer(BaseMCPServer):
                     "newPassword": password
                 }
             }
+            if current_password is not None:
+                params["body"]["currentPassword"] = current_password
             response = await self.http_client.execute(
                 command="POST /v2/members/{member_id}/password",
                 params=params,
@@ -2770,7 +2656,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response
             )
         except Exception as e:
-            logger.error(f"Error updating password for member {member_id}: {e}")
+            logger.error("Membership update_member_password failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to update password: {str(e)}",
                 error_code="UPDATE_PASSWORD_FAILED"
@@ -2820,7 +2706,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response
             )
         except Exception as e:
-            logger.error(f"Error listing roles: {e}")
+            logger.error("Membership list_roles failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to list roles: {str(e)}",
                 error_code="LIST_ROLES_FAILED"
@@ -2830,83 +2716,62 @@ class MembershipMCPServer(BaseMCPServer):
         self,
         name: str,
         org_id: int,
-        code: Optional[str] = None,
         description: Optional[str] = None,
         is_position: bool = False,
         active: bool = True,
+        headcount: Optional[int] = None,
+        is_unique: Optional[bool] = None,
         auth_token: Optional[str] = _UNSET,
-        tenant_id: Optional[int] = _UNSET
+        tenant_id: Optional[int] = _UNSET,
     ) -> ToolResult:
-        """Create a role in an organization."""
+        """Create a role or position using the current Membership contract."""
+        dispatched = False
         try:
             effective_token = self._execution_token(auth_token)
-            effective_tenant = self._execution_tenant(tenant_id)
-            org_id_int = int(org_id)
-
-            # Pre-check existing roles in this org:
-            # - same name => reuse directly
-            # - collect existing codes for uniqueness
-            roles_resp = await self.http_client.execute(
-                command="GET /v2/roles",
-                params={"query": {"page": 1, "limit": 200, "org_id": org_id_int}},
-                auth_token=effective_token,
-                tenant_id=effective_tenant
-            )
-            existing_roles = roles_resp.get("data", []) if isinstance(roles_resp, dict) else []
-
-            existing_codes = set()
-            for role in existing_roles:
-                role_name = str(role.get("name", "")).strip().lower()
-                role_org = role.get("org_id", role.get("orgId"))
-                role_code = role.get("code")
-
-                if role_code:
-                    existing_codes.add(str(role_code).upper())
-
-                if role_name == name.strip().lower() and (
-                    role_org is None or str(role_org) == str(org_id_int)
-                ):
-                    return ToolResult.success(
-                        content=f"Role already exists. Reused existing: {name}",
-                        data=role
-                    )
-
-            final_code = self._build_unique_role_code(
-                base_code=code or self._role_code_from_name(name),
-                org_id=org_id_int,
-                existing_codes=existing_codes
-            )
-
-            payload = {
-                "name": name,
-                "code": final_code,
-                "org_id": org_id_int,
-                "is_position": is_position,
-                "active": active
-            }
-            if description:
-                payload["description"] = description
-
-            params = {
-                "body": payload
-            }
+            effective_tenant = int(self._execution_tenant(tenant_id))
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("请提供角色或岗位名称。")
+            if isinstance(org_id, bool) or not str(org_id).isdigit() or int(org_id) <= 0:
+                raise ValueError("请指定当前租户中的有效组织。")
+            if not isinstance(is_position, bool) or not isinstance(active, bool) or (is_unique is not None and not isinstance(is_unique, bool)):
+                raise ValueError("角色启用状态、岗位类型和唯一岗位标记必须是布尔值。")
+            if headcount is not None and (isinstance(headcount, bool) or not isinstance(headcount, int) or headcount < 0):
+                raise ValueError("岗位编制必须是非负整数。")
+            if description is not None and not isinstance(description, str):
+                raise ValueError("请用文字描述角色或岗位职责。")
+            org_id = int(org_id)
+            orgs = await self._read_directory("org", "", effective_token, effective_tenant)
+            if any(str(org.get('tenantId')) != str(effective_tenant) for org in orgs):
+                raise ValueError("无法确认组织目录的租户范围，请核对后重试。")
+            org_ids = {str(org['id']) for org in orgs}
+            if not any(str(org['id']) == str(org_id) and org.get('active') is not False for org in orgs):
+                raise ValueError("当前租户中未找到可用组织，请明确角色所属部门。")
+            roles = await self._read_directory("role", "", effective_token, effective_tenant)
+            for role in roles:
+                role_org = role.get('org_id', role.get('orgId'))
+                if str(role_org) not in org_ids or ('org_id' in role and 'orgId' in role and str(role['org_id']) != str(role['orgId'])):
+                    raise ValueError("无法确认角色目录的组织范围，请核对后重试。")
+            matches = [role for role in roles if str(role.get('name', '')).strip().casefold() == name.strip().casefold()]
+            payload = {'name': name, 'org_id': org_id, 'is_position': is_position, 'active': active}
+            for key, value in (('description', description), ('headcount', headcount), ('is_unique', is_unique)):
+                if value is not None:
+                    payload[key] = value
+            if len(matches) > 1:
+                raise ValueError("当前租户中有多个同名角色，请明确要使用的角色。")
+            if matches:
+                role = matches[0]
+                expected = {key: value for key, value in payload.items() if key not in {'name', 'org_id'}}
+                if str(role.get('org_id', role.get('orgId'))) != str(org_id) or any(role.get(key) != value for key, value in expected.items()):
+                    raise ValueError("已有同名角色，但所属部门、岗位或其他属性与要求不同，请确认如何处理。")
+                return ToolResult.success(content="已有完全匹配的角色或岗位，已复用。", data=role)
+            dispatched = True
             response = await self.http_client.execute(
-                command="POST /v2/roles",
-                params=params,
-                auth_token=effective_token,
-                tenant_id=effective_tenant
+                command="POST /v2/roles", params={'body': payload},
+                auth_token=effective_token, tenant_id=effective_tenant,
             )
-
-            return ToolResult.success(
-                content=f"Created role {name} (code: {final_code})",
-                data=response
-            )
-        except Exception as e:
-            logger.error(f"Error creating role {name}: {e}")
-            return ToolResult.error(
-                content=f"Failed to create role: {str(e)}",
-                error_code="CREATE_ROLE_FAILED"
-            )
+            return ToolResult.success(content="角色或岗位创建请求已完成，实际资料仍需核验。", data=response)
+        except Exception as error:
+            return membership_failure(error, "CREATE_ROLE_FAILED", dispatched=dispatched)
 
     async def assign_role(
         self,
@@ -2918,6 +2783,7 @@ class MembershipMCPServer(BaseMCPServer):
         tenant_id: Optional[int] = _UNSET,
     ) -> ToolResult:
         """Assign a role to a member."""
+        dispatched = False
         try:
             effective_token = self._execution_token(auth_token)
             effective_tenant = self._execution_tenant(tenant_id)
@@ -2954,6 +2820,7 @@ class MembershipMCPServer(BaseMCPServer):
                 },
                 "body": payload
             }
+            dispatched = True
             response = await self.http_client.execute(
                 command="POST /v2/members/{member_id}/roles",
                 params=params,
@@ -2971,12 +2838,9 @@ class MembershipMCPServer(BaseMCPServer):
                     "resolved_role": resolved_role,
                 }
             )
-        except Exception as e:
-            logger.error(f"Error assigning role: {e}")
-            return ToolResult.error(
-                content=f"Failed to assign role: {str(e)}",
-                error_code="ASSIGN_ROLE_FAILED"
-            )
+        except Exception as error:
+            logger.error("Membership tool assign_role failed")
+            return membership_failure(error, 'ASSIGN_ROLE_FAILED', dispatched=dispatched)
 
     async def list_orgs(
         self,
@@ -3022,7 +2886,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response
             )
         except Exception as e:
-            logger.error(f"Error listing organizations: {e}")
+            logger.error("Membership list_orgs failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to list organizations: {str(e)}",
                 error_code="LIST_ORGS_FAILED"
@@ -3047,7 +2911,7 @@ class MembershipMCPServer(BaseMCPServer):
             fields = match_fields or ["name", "code", "type"]
 
             candidate_orgs = orgs
-            if not candidate_orgs:
+            if candidate_orgs is None:
                 effective_token = self._execution_token(auth_token)
                 effective_tenant = self._execution_tenant(tenant_id)
                 if not effective_token:
@@ -3058,7 +2922,7 @@ class MembershipMCPServer(BaseMCPServer):
                 try:
                     candidate_orgs = await self._read_directory("org", query, effective_token, effective_tenant)
                 except DirectoryIncomplete as incomplete:
-                    logger.warning(f"Organization lookup is incomplete: {incomplete}")
+                    logger.warning("Membership _lookup_org_text failed error_type=%s", type(incomplete).__name__)
                     return ToolResult.error(
                         content="The list of organizations could not be read completely, so no answer is given",
                         error_code="LOOKUP_ORG_INCOMPLETE",
@@ -3096,7 +2960,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data={"status": "multiple", "query": query, "candidates": matches[:10]},
             )
         except Exception as e:
-            logger.error(f"Error resolving organization ID for query '{query}': {e}")
+            logger.error("Membership _lookup_org_text failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to resolve organization ID: {str(e)}",
                 error_code="LOOKUP_ORG_FAILED",
@@ -3141,7 +3005,7 @@ class MembershipMCPServer(BaseMCPServer):
                 }
             )
         except Exception as e:
-            logger.error(f"Error getting organization {org_id or query}: {e}")
+            logger.error("Membership get_org failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to get organization: {str(e)}",
                 error_code="GET_ORG_FAILED"
@@ -3268,11 +3132,11 @@ class MembershipMCPServer(BaseMCPServer):
                 )
             
             except Exception as e:
-                logger.error(f"Error querying organizations: {e}")
+                logger.error("Membership get_org_hierarchy failed error_type=%s", type(e).__name__)
                 raise
                 
         except Exception as e:
-            logger.error(f"Error getting organization hierarchy for {org_id}: {e}")
+            logger.error("Membership get_org_hierarchy failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to get organization hierarchy: {str(e)}",
                 error_code="GET_ORG_HIERARCHY_FAILED"
@@ -3346,7 +3210,7 @@ class MembershipMCPServer(BaseMCPServer):
                 }
             )
         except Exception as e:
-            logger.error(f"Error rendering org chart for {org_id or query}: {e}")
+            logger.error("Membership render_org_chart failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to render organization chart: {str(e)}",
                 error_code="RENDER_ORG_CHART_FAILED"
@@ -3364,95 +3228,55 @@ class MembershipMCPServer(BaseMCPServer):
         auth_token: Optional[str] = _UNSET,
         tenant_id: Optional[int] = _UNSET
     ) -> ToolResult:
-        """Create a new organization unit with semantic dedup safeguards."""
+        """Create only after a complete scoped directory and exact reuse checks."""
+        dispatched = False
         try:
             effective_token = self._execution_token(auth_token)
-            effective_tenant = self._execution_tenant(tenant_id)
-
-            # Infer org type when omitted: root defaults to company, child defaults to dept
+            effective_tenant = int(self._execution_tenant(tenant_id))
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("请提供要创建的部门或组织名称。")
+            if valid_until is not None:
+                raise ValueError("当前组织创建接口不支持到期时间，不能保证该要求生效。")
+            if not isinstance(is_temporary, bool) or not isinstance(force_create, bool):
+                raise ValueError("临时组织和强制新建标记必须是布尔值。")
+            if parent_id is not None and (isinstance(parent_id, bool) or not str(parent_id).isdigit() or int(parent_id) <= 0):
+                raise ValueError("请指定当前租户中的有效上级组织。")
+            parent_id = int(parent_id) if parent_id is not None else None
             inferred_type = type or ("company" if parent_id is None else "dept")
-
-            # Pre-check existing orgs to avoid semantic duplicates
-            orgs_resp = await self.http_client.execute(
-                command="GET /v2/orgs",
-                params={"query": {"page": 1, "limit": 200}},
-                auth_token=effective_token,
-                tenant_id=effective_tenant
-            )
-            existing_orgs = orgs_resp.get("data", []) if isinstance(orgs_resp, dict) else []
-
-            target_key = self._org_name_semantic_key(name)
-            target_parent = parent_id
-
-            # 1) Exact semantic match under same parent -> reuse
-            for org in existing_orgs:
-                org_name = str(org.get("name", ""))
-                org_parent = org.get("parentId")
-                if org_parent != target_parent:
-                    continue
-                if self._org_name_semantic_key(org_name) == target_key:
-                    return ToolResult.success(
-                        content=f"Organization already exists. Reused existing: {org_name}",
-                        data=org
-                    )
-
-            # 2) Ambiguous similar names -> require explicit confirmation
-            if not force_create:
-                similar = []
-                for org in existing_orgs:
-                    org_name = str(org.get("name", ""))
-                    org_parent = org.get("parentId")
-                    if org_parent != target_parent:
-                        continue
-                    score = self._org_name_similarity(name, org_name)
-                    if score >= 0.75:
-                        similar.append({
-                            "id": org.get("id"),
-                            "name": org_name,
-                            "similarity": round(score, 3)
-                        })
-
-                if similar:
-                    similar_sorted = sorted(similar, key=lambda x: x["similarity"], reverse=True)[:5]
-                    return ToolResult.error(
-                        content=(
-                            "Found similar existing organization names. "
-                            "Please confirm reuse vs force create. Candidates: "
-                            f"{similar_sorted}"
-                        ),
-                        error_code="AMBIGUOUS_ORG_MATCH"
-                    )
-
-            payload = {
-                "name": name,
-                "type": inferred_type,
-                "isTemporary": is_temporary
-            }
+            if inferred_type not in {"company", "dept", "team", "committee", "project", "taskforce"}:
+                raise ValueError("组织类型无效，请明确公司、部门或团队等类型。")
+            existing_orgs = await self._read_directory("org", "", effective_token, effective_tenant)
+            if any(str(org.get("tenantId")) != str(effective_tenant) or "parentId" not in org for org in existing_orgs):
+                raise ValueError("无法确认完整组织目录的租户和层级，请核对后重试。")
+            if parent_id is not None and not any(str(org['id']) == str(parent_id) and org.get('active') is not False for org in existing_orgs):
+                raise ValueError("当前租户中未找到可用的上级组织，请明确所属部门。")
+            same_parent = [org for org in existing_orgs if org['parentId'] == parent_id]
+            matches = [org for org in same_parent if str(org.get('name', '')).strip().casefold() == name.strip().casefold()]
+            if len(matches) > 1:
+                raise ValueError("同一上级下存在多个同名组织，请明确要使用的组织。")
+            if matches:
+                org = matches[0]
+                expected = {'type': inferred_type, 'isTemporary': is_temporary}
+                if description is not None:
+                    expected['description'] = description
+                if org.get('active') is False or any(org.get(key) != value for key, value in expected.items()):
+                    raise ValueError("已有同名组织，但类型、临时属性或描述与要求不同，请确认复用还是调整要求。")
+                return ToolResult.success(content="已有完全匹配的组织，已复用。", data=org)
+            if not force_create and any(self._org_name_similarity(name, str(org.get('name', ''))) >= 0.75 for org in same_parent):
+                raise ValueError("同一上级下有名称相近的组织，请确认复用现有组织还是新建。")
+            payload = {'name': name, 'type': inferred_type, 'isTemporary': is_temporary}
             if parent_id is not None:
-                payload["parentId"] = parent_id
-            if description:
-                payload["description"] = description
-            if valid_until:
-                payload["validUntil"] = valid_until
-
-            params = {"body": payload}
+                payload['parentId'] = parent_id
+            if description is not None:
+                payload['description'] = description
+            dispatched = True
             response = await self.http_client.execute(
-                command="POST /v2/orgs",
-                params=params,
-                auth_token=effective_token,
-                tenant_id=effective_tenant
+                command="POST /v2/orgs", params={'body': payload},
+                auth_token=effective_token, tenant_id=effective_tenant,
             )
-
-            return ToolResult.success(
-                content=f"Created organization {name}",
-                data=response
-            )
-        except Exception as e:
-            logger.error(f"Error creating organization {name}: {e}")
-            return ToolResult.error(
-                content=f"Failed to create organization: {str(e)}",
-                error_code="CREATE_ORG_FAILED"
-            )
+            return ToolResult.success(content="组织创建请求已完成，层级及资料仍需核验。", data=response)
+        except Exception as error:
+            return membership_failure(error, "CREATE_ORG_FAILED", dispatched=dispatched)
 
 
     async def update_org(
@@ -3501,7 +3325,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response
             )
         except Exception as e:
-            logger.error(f"Error updating organization {org_id}: {e}")
+            logger.error("Membership update_org failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to update organization: {str(e)}",
                 error_code="UPDATE_ORG_FAILED"
@@ -3527,7 +3351,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response
             )
         except Exception as e:
-            logger.error(f"Error deleting organization {org_id}: {e}")
+            logger.error("Membership delete_org failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to delete organization: {str(e)}",
                 error_code="DELETE_ORG_FAILED"
@@ -3543,6 +3367,7 @@ class MembershipMCPServer(BaseMCPServer):
         tenant_id: Optional[int] = _UNSET,
     ) -> ToolResult:
         """Assign a member to an organization unit."""
+        dispatched = False
         try:
             effective_token = self._execution_token(auth_token)
             effective_tenant = self._execution_tenant(tenant_id)
@@ -3579,6 +3404,7 @@ class MembershipMCPServer(BaseMCPServer):
                 },
                 "body": payload
             }
+            dispatched = True
             response = await self.http_client.execute(
                 command="POST /v2/members/{member_id}/orgs",
                 params=params,
@@ -3596,12 +3422,9 @@ class MembershipMCPServer(BaseMCPServer):
                     "resolved_org": resolved_org,
                 }
             )
-        except Exception as e:
-            logger.error(f"Error assigning member to organization: {e}")
-            return ToolResult.error(
-                content=f"Failed to assign member to organization: {str(e)}",
-                error_code="ASSIGN_MEMBER_TO_ORG_FAILED"
-            )
+        except Exception as error:
+            logger.error("Membership tool assign_member_to_org failed")
+            return membership_failure(error, 'ASSIGN_MEMBER_TO_ORG_FAILED', dispatched=dispatched)
 
     async def get_member_roles(
         self,
@@ -3670,12 +3493,9 @@ class MembershipMCPServer(BaseMCPServer):
                     "raw": response,
                 },
             )
-        except Exception as e:
-            logger.error(f"Error getting member roles for {member_id or query}: {e}")
-            return ToolResult.error(
-                content=f"Failed to get member roles: {str(e)}",
-                error_code="GET_MEMBER_ROLES_FAILED",
-            )
+        except Exception as error:
+            logger.error("Membership tool get_member_roles failed")
+            return membership_failure(error, 'GET_MEMBER_ROLES_FAILED', dispatched=True)
 
     async def get_member_orgs(self, member_id: str, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
         """Get all organizations a member belongs to."""
@@ -3697,22 +3517,19 @@ class MembershipMCPServer(BaseMCPServer):
                 content=f"Found {count} organizations for member {member_id}",
                 data=response
             )
-        except Exception as e:
-            logger.error(f"Error getting member organizations: {e}")
-            return ToolResult.error(
-                content=f"Failed to get member organizations: {str(e)}",
-                error_code="GET_MEMBER_ORGS_FAILED"
-            )
+        except Exception as error:
+            logger.error("Membership tool get_member_orgs failed")
+            return membership_failure(error, 'GET_MEMBER_ORGS_FAILED', dispatched=True)
 
-    def _build_llm_provider_payload(self, **kwargs: Any) -> Dict[str, Any]:
+    def _build_llm_provider_payload(self, values: Dict[str, Any]) -> Dict[str, Any]:
         allowed_fields = [
-            "name", "type", "baseUrl", "model", "apiKeyRef", "apiKey",
+            "name", "type", "baseUrl", "model", "apiKey",
             "enabled", "active", "priority", "timeout", "temperature",
-            "maxTokens", "topP", "costPer1kTokens", "capabilities",
-            "contextWindow", "supportsMultimodal", "supportedFormats",
+            "maxTokens", "capabilities",
+            "contextWindow", "supportsMultimodal",
             "embeddingDimensions", "metadata",
         ]
-        return {key: kwargs[key] for key in allowed_fields if kwargs.get(key) is not None}
+        return {key: values[key] for key in allowed_fields if values.get(key) is not None}
 
     async def list_llm_providers(self, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
         """List all LLM providers."""
@@ -3726,7 +3543,7 @@ class MembershipMCPServer(BaseMCPServer):
             providers = response.get("providers", []) if isinstance(response, dict) else []
             return ToolResult.success(content=f"Found {len(providers)} LLM providers", data=response)
         except Exception as e:
-            logger.error(f"Error listing LLM providers: {e}")
+            logger.error("Membership list_llm_providers failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to list LLM providers: {str(e)}", error_code="LIST_LLM_PROVIDERS_FAILED")
 
     async def get_llm_provider(self, name: str, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
@@ -3740,7 +3557,7 @@ class MembershipMCPServer(BaseMCPServer):
             )
             return ToolResult.success(content=f"Retrieved LLM provider {name}", data=response)
         except Exception as e:
-            logger.error(f"Error getting LLM provider {name}: {e}")
+            logger.error("Membership get_llm_provider failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to get LLM provider: {str(e)}", error_code="GET_LLM_PROVIDER_FAILED")
 
     async def create_llm_provider(
@@ -3749,7 +3566,6 @@ class MembershipMCPServer(BaseMCPServer):
         type: Optional[str] = None,
         baseUrl: Optional[str] = None,
         model: Optional[str] = None,
-        apiKeyRef: Optional[str] = None,
         apiKey: Optional[str] = None,
         enabled: Optional[bool] = None,
         active: Optional[bool] = None,
@@ -3757,12 +3573,9 @@ class MembershipMCPServer(BaseMCPServer):
         timeout: Optional[int] = None,
         temperature: Optional[float] = None,
         maxTokens: Optional[int] = None,
-        topP: Optional[float] = None,
-        costPer1kTokens: Optional[float] = None,
         capabilities: Optional[List[str]] = None,
         contextWindow: Optional[int] = None,
         supportsMultimodal: Optional[bool] = None,
-        supportedFormats: Optional[List[str]] = None,
         embeddingDimensions: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
         auth_token: Optional[str] = _UNSET,
@@ -3770,7 +3583,7 @@ class MembershipMCPServer(BaseMCPServer):
     ) -> ToolResult:
         """Create an LLM provider."""
         try:
-            payload = self._build_llm_provider_payload(**locals())
+            payload = self._build_llm_provider_payload(locals())
             response = await self.http_client.execute(
                 command="POST /v2/llm/providers",
                 params={"body": payload},
@@ -3779,7 +3592,7 @@ class MembershipMCPServer(BaseMCPServer):
             )
             return ToolResult.success(content=f"Created LLM provider {name}", data=response)
         except Exception as e:
-            logger.error(f"Error creating LLM provider {name}: {e}")
+            logger.error("Membership create_llm_provider failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to create LLM provider: {str(e)}", error_code="CREATE_LLM_PROVIDER_FAILED")
 
     async def update_llm_provider(
@@ -3788,7 +3601,6 @@ class MembershipMCPServer(BaseMCPServer):
         type: Optional[str] = None,
         baseUrl: Optional[str] = None,
         model: Optional[str] = None,
-        apiKeyRef: Optional[str] = None,
         apiKey: Optional[str] = None,
         enabled: Optional[bool] = None,
         active: Optional[bool] = None,
@@ -3796,12 +3608,9 @@ class MembershipMCPServer(BaseMCPServer):
         timeout: Optional[int] = None,
         temperature: Optional[float] = None,
         maxTokens: Optional[int] = None,
-        topP: Optional[float] = None,
-        costPer1kTokens: Optional[float] = None,
         capabilities: Optional[List[str]] = None,
         contextWindow: Optional[int] = None,
         supportsMultimodal: Optional[bool] = None,
-        supportedFormats: Optional[List[str]] = None,
         embeddingDimensions: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
         auth_token: Optional[str] = _UNSET,
@@ -3809,7 +3618,7 @@ class MembershipMCPServer(BaseMCPServer):
     ) -> ToolResult:
         """Update an LLM provider."""
         try:
-            payload = self._build_llm_provider_payload(**locals())
+            payload = self._build_llm_provider_payload(locals())
             response = await self.http_client.execute(
                 command="PUT /v2/llm/providers/{name}",
                 params={"path": {"name": name}, "body": payload},
@@ -3818,7 +3627,7 @@ class MembershipMCPServer(BaseMCPServer):
             )
             return ToolResult.success(content=f"Updated LLM provider {name}", data=response)
         except Exception as e:
-            logger.error(f"Error updating LLM provider {name}: {e}")
+            logger.error("Membership update_llm_provider failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to update LLM provider: {str(e)}", error_code="UPDATE_LLM_PROVIDER_FAILED")
 
     async def delete_llm_provider(self, name: str, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
@@ -3832,7 +3641,7 @@ class MembershipMCPServer(BaseMCPServer):
             )
             return ToolResult.success(content=f"Deleted LLM provider {name}", data=response)
         except Exception as e:
-            logger.error(f"Error deleting LLM provider {name}: {e}")
+            logger.error("Membership delete_llm_provider failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to delete LLM provider: {str(e)}", error_code="DELETE_LLM_PROVIDER_FAILED")
 
     async def set_llm_provider_enabled(self, name: str, enabled: bool, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
@@ -3846,7 +3655,7 @@ class MembershipMCPServer(BaseMCPServer):
             )
             return ToolResult.success(content=f"Set LLM provider {name} enabled={enabled}", data=response)
         except Exception as e:
-            logger.error(f"Error setting LLM provider enabled state for {name}: {e}")
+            logger.error("Membership set_llm_provider_enabled failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to set LLM provider enabled state: {str(e)}", error_code="SET_LLM_PROVIDER_ENABLED_FAILED")
 
     async def set_active_llm_provider(self, name: str, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
@@ -3860,7 +3669,7 @@ class MembershipMCPServer(BaseMCPServer):
             )
             return ToolResult.success(content=f"Set active LLM provider to {name}", data=response)
         except Exception as e:
-            logger.error(f"Error setting active LLM provider {name}: {e}")
+            logger.error("Membership set_active_llm_provider failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to set active LLM provider: {str(e)}", error_code="SET_ACTIVE_LLM_PROVIDER_FAILED")
 
     async def list_llm_usage_configs(self, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
@@ -3875,7 +3684,7 @@ class MembershipMCPServer(BaseMCPServer):
             configs = response.get("configs", []) if isinstance(response, dict) else []
             return ToolResult.success(content=f"Found {len(configs)} LLM usage configs", data=response)
         except Exception as e:
-            logger.error(f"Error listing LLM usage configs: {e}")
+            logger.error("Membership list_llm_usage_configs failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to list LLM usage configs: {str(e)}", error_code="LIST_LLM_USAGE_CONFIGS_FAILED")
 
     async def upsert_llm_usage_config(
@@ -3900,7 +3709,7 @@ class MembershipMCPServer(BaseMCPServer):
             )
             return ToolResult.success(content=f"Saved LLM usage config {purpose}", data=response)
         except Exception as e:
-            logger.error(f"Error upserting LLM usage config {purpose}: {e}")
+            logger.error("Membership upsert_llm_usage_config failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to upsert LLM usage config: {str(e)}", error_code="UPSERT_LLM_USAGE_CONFIG_FAILED")
 
     async def delete_llm_usage_config(self, purpose: str, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
@@ -3914,7 +3723,7 @@ class MembershipMCPServer(BaseMCPServer):
             )
             return ToolResult.success(content=f"Deleted LLM usage config {purpose}", data=response)
         except Exception as e:
-            logger.error(f"Error deleting LLM usage config {purpose}: {e}")
+            logger.error("Membership delete_llm_usage_config failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to delete LLM usage config: {str(e)}", error_code="DELETE_LLM_USAGE_CONFIG_FAILED")
 
     async def resolve_llm_usage_config(self, purpose: str, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
@@ -3929,7 +3738,7 @@ class MembershipMCPServer(BaseMCPServer):
             count = response.get("count", 0) if isinstance(response, dict) else 0
             return ToolResult.success(content=f"Resolved {count} providers for LLM usage {purpose}", data=response)
         except Exception as e:
-            logger.error(f"Error resolving LLM usage config {purpose}: {e}")
+            logger.error("Membership resolve_llm_usage_config failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to resolve LLM usage config: {str(e)}", error_code="RESOLVE_LLM_USAGE_CONFIG_FAILED")
 
     async def manage_tenant(
@@ -4083,7 +3892,7 @@ class MembershipMCPServer(BaseMCPServer):
 
             return ToolResult.error(content=f"Unsupported tenant action: {action}", error_code="UNSUPPORTED_TENANT_ACTION")
         except Exception as e:
-            logger.error(f"Error managing tenant action={action}: {e}")
+            logger.error("Membership manage_tenant failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to manage tenant: {str(e)}", error_code="MANAGE_TENANT_FAILED")
 
     async def manage_agent(
@@ -4193,7 +4002,7 @@ class MembershipMCPServer(BaseMCPServer):
 
             return ToolResult.error(content=f"Unsupported agent action: {action}", error_code="UNSUPPORTED_AGENT_ACTION")
         except Exception as e:
-            logger.error(f"Error managing agent action={action}: {e}")
+            logger.error("Membership manage_agent failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to manage agent: {str(e)}", error_code="MANAGE_AGENT_FAILED")
 
     async def manage_settings(
@@ -4262,7 +4071,7 @@ class MembershipMCPServer(BaseMCPServer):
 
             return ToolResult.error(content=f"Unsupported settings action: {action}", error_code="UNSUPPORTED_SETTINGS_ACTION")
         except Exception as e:
-            logger.error(f"Error managing settings action={action}: {e}")
+            logger.error("Membership manage_settings failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to manage settings: {str(e)}", error_code="MANAGE_SETTINGS_FAILED")
 
     async def query_audit_logs(
@@ -4300,7 +4109,7 @@ class MembershipMCPServer(BaseMCPServer):
             logs = response.get("data", []) if isinstance(response, dict) else []
             return ToolResult.success(content=f"Found {len(logs)} audit logs", data=response)
         except Exception as e:
-            logger.error(f"Error querying audit logs: {e}")
+            logger.error("Membership query_audit_logs failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to query audit logs: {str(e)}", error_code="QUERY_AUDIT_LOGS_FAILED")
 
     async def manage_auth_session(
@@ -4310,8 +4119,6 @@ class MembershipMCPServer(BaseMCPServer):
         username: Optional[str] = None,
         password: Optional[str] = None,
         device_id: Optional[str] = None,
-        client_id: Optional[str] = None,
-        client_secret: Optional[str] = None,
         refresh_token: Optional[str] = None,
         contact: Optional[str] = None,
         channel: Optional[str] = None,
@@ -4332,27 +4139,20 @@ class MembershipMCPServer(BaseMCPServer):
             effective_tenant = self._execution_tenant(tenant_id)
             normalized_action = str(action or "").strip().lower()
 
-            if normalized_action == "issue_token":
-                if not grant_type:
-                    return ToolResult.error(content="grant_type is required for issue_token", error_code="GRANT_TYPE_REQUIRED")
-                body: Dict[str, Any] = {"grant_type": grant_type}
-                if username is not None:
-                    body["username"] = username
-                if password is not None:
-                    body["password"] = password
-                if client_id is not None:
-                    body["client_id"] = client_id
-                if client_secret is not None:
-                    body["client_secret"] = client_secret
-                if refresh_token is not None:
-                    body["refresh_token"] = refresh_token
+            if normalized_action in {"issue_token", "refresh_token"}:
+                if (normalized_action == "issue_token" and not grant_type) or (grant_type is not None and grant_type.lower() != "refresh_token"):
+                    return ToolResult.error(content="当前token端点只支持refresh_token，不能签发其他grant类型。", error_code="UNSUPPORTED_GRANT_TYPE")
+                if not refresh_token:
+                    return ToolResult.error(content="refresh_token is required for token refresh", error_code="REFRESH_TOKEN_REQUIRED")
+                if normalized_action == "issue_token" and any(value is not None for value in (username, password)):
+                    return ToolResult.error(content="刷新令牌不接受用户名、密码或客户端授权资料。", error_code="INVALID_REFRESH_FIELDS")
                 response = await self.http_client.execute(
-                    command="POST /v2/auth/token",
-                    params={"body": body},
+                    command="POST /v2/auth/token/refresh",
+                    params={"body": {"grant_type": "refresh_token", "refresh_token": refresh_token}},
                     auth_token=effective_token,
                     tenant_id=effective_tenant,
                 )
-                return ToolResult.success(content="Issued access token", data=response)
+                return ToolResult.success(content="Refreshed access token", data=response)
 
             if normalized_action == "login":
                 if not username or not password:
@@ -4404,15 +4204,6 @@ class MembershipMCPServer(BaseMCPServer):
                 )
                 return ToolResult.success(content="Auto login completed", data=response)
 
-            if normalized_action == "refresh_token":
-                response = await self.http_client.execute(
-                    command="POST /v2/auth/token/refresh",
-                    params={},
-                    auth_token=effective_token,
-                    tenant_id=effective_tenant,
-                )
-                return ToolResult.success(content="Refreshed access token", data=response)
-
             if normalized_action == "check_authz":
                 if not resource or not permission_action:
                     return ToolResult.error(content="resource and permission_action are required for check_authz", error_code="AUTHZ_FIELDS_REQUIRED")
@@ -4432,7 +4223,7 @@ class MembershipMCPServer(BaseMCPServer):
 
             return ToolResult.error(content=f"Unsupported auth/session action: {action}", error_code="UNSUPPORTED_AUTH_ACTION")
         except Exception as e:
-            logger.error(f"Error managing auth/session action={action}: {e}")
+            logger.error("Membership manage_auth_session failed error_type=%s", type(e).__name__)
             return ToolResult.error(content=f"Failed to manage auth/session: {str(e)}", error_code="MANAGE_AUTH_SESSION_FAILED")
 
     async def get_subject_permissions(
@@ -4554,7 +4345,7 @@ class MembershipMCPServer(BaseMCPServer):
                 },
             )
         except Exception as e:
-            logger.error(f"Error getting subject permissions for {subject_type}:{subject_id or query}: {e}")
+            logger.error("Membership get_subject_permissions failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to get subject permissions: {str(e)}",
                 error_code="GET_SUBJECT_PERMISSIONS_FAILED",
@@ -4568,139 +4359,52 @@ class MembershipMCPServer(BaseMCPServer):
         auth_token: Optional[str] = _UNSET,
         tenant_id: Optional[int] = _UNSET,
     ) -> ToolResult:
-        """Get a member's effective permissions from available APIs."""
+        """Read grant records without claiming an effective authorization decision."""
         try:
             effective_token = self._execution_token(auth_token)
             effective_tenant = self._execution_tenant(tenant_id)
-
             member_result = await self.get_member(
-                member_id=member_id,
-                query=query,
-                auth_token=effective_token,
-                tenant_id=effective_tenant,
+                member_id=member_id, query=query,
+                auth_token=effective_token, tenant_id=effective_tenant,
             )
             if member_result.is_error:
                 return member_result
-
             resolved_member_id = str(member_result.data.get("resolved_member_id") or member_result.data.get("id"))
             member = member_result.data.get("resolved_member") or member_result.data.get("member") or member_result.data
-
             params: Dict[str, Any] = {"path": {"id": int(resolved_member_id)}}
             if org_id is not None:
                 params["query"] = {"org_id": org_id}
-            permissions_response = await self.http_client.execute(
-                command="GET /v2/members/{id}/permissions",
-                params=params,
-                auth_token=effective_token,
-                tenant_id=effective_tenant,
+            response = await self.http_client.execute(
+                command="GET /v2/members/{id}/permissions", params=params,
+                auth_token=effective_token, tenant_id=effective_tenant,
             )
-            roles_result = await self.get_member_roles(
-                member_id=resolved_member_id,
-                org_id=org_id,
-                auth_token=effective_token,
-                tenant_id=effective_tenant,
-            )
-            member_orgs_result = await self.get_member_orgs(
-                member_id=resolved_member_id,
-                auth_token=effective_token,
-                tenant_id=effective_tenant,
-            )
-            member_orgs: List[Dict[str, Any]] = []
-            if not member_orgs_result.is_error:
-                member_orgs = member_orgs_result.data.get("data", member_orgs_result.data.get("orgs", []))
-                if not isinstance(member_orgs, list):
-                    member_orgs = []
-
-            ancestor_orgs: List[Dict[str, Any]] = []
-            seen_org_ids = set()
-            for org in member_orgs:
-                org_identifier = org.get("id")
-                if org_identifier is None:
-                    continue
-                hierarchy_result = await self.get_org_hierarchy(
-                    org_id=str(org_identifier),
-                    direction="ancestors",
-                    max_depth=10,
-                    auth_token=effective_token,
-                    tenant_id=effective_tenant,
-                )
-                if hierarchy_result.is_error:
-                    continue
-                for ancestor in hierarchy_result.data.get("ancestors", []):
-                    ancestor_id = ancestor.get("id")
-                    if ancestor_id is None or ancestor_id in seen_org_ids:
-                        continue
-                    seen_org_ids.add(ancestor_id)
-                    ancestor_orgs.append(ancestor)
-
-            direct_permissions = permissions_response.get("direct_permissions", [])
-            role_permissions = permissions_response.get("role_permissions", [])
-            member_roles = []
-            roles_response: Any = None
-            if not roles_result.is_error:
-                roles_response = roles_result.data.get("raw")
-                member_roles = roles_result.data.get("roles", [])
-
-            effective_permissions: List[Dict[str, Any]] = []
-            permission_keys = set()
-
-            def add_permission(permission: Dict[str, Any], source_type: str, source_id: Optional[Any] = None, source_name: Optional[str] = None):
-                if not isinstance(permission, dict):
-                    return
-                key = (
-                    permission.get("id"),
-                    permission.get("code"),
-                    permission.get("resource"),
-                    permission.get("action"),
-                    source_type,
-                    source_id,
-                )
-                if key in permission_keys:
-                    return
-                permission_keys.add(key)
-                effective_permissions.append({
-                    **permission,
-                    "source_type": source_type,
-                    "source_id": source_id,
-                    "source_name": source_name,
-                })
-
-            for permission in direct_permissions:
-                add_permission(permission, "member", resolved_member_id, member.get("username") or member.get("fullName"))
-
-            for role_entry in role_permissions:
-                role = role_entry.get("role", {}) if isinstance(role_entry, dict) else {}
-                for permission in role_entry.get("permissions", []) if isinstance(role_entry, dict) else []:
-                    add_permission(permission, "role", role.get("id"), role.get("name"))
-
-            limitations: List[str] = []
-            if member_orgs or ancestor_orgs:
-                limitations.append("Organization-derived permissions were not expanded because the public Membership command set does not expose organization permission lookup.")
-
+            if (not isinstance(response, dict) or str(response.get("member_id")) != resolved_member_id
+                or not isinstance(response.get("direct_permissions"), list)
+                or not isinstance(response.get("role_permissions"), list)
+                or any(not isinstance(item, dict) for item in response["direct_permissions"])
+                or any(not isinstance(item, dict) or not isinstance(item.get("role"), dict)
+                       or not isinstance(item.get("permissions"), list)
+                       or any(not isinstance(grant, dict) for grant in item["permissions"])
+                       for item in response["role_permissions"])):
+                raise ValueError("Permission record response is incomplete or has a different member")
             return ToolResult.success(
-                content=f"Computed effective permissions for member {resolved_member_id}",
+                content="已读取授权记录；有效权限尚未核验。Grant records read; effective authorization not evaluated.",
                 data={
-                    "member": member,
-                    "member_id": resolved_member_id,
-                    "direct_permissions": direct_permissions,
-                    "role_permissions": role_permissions,
-                    "effective_permissions": effective_permissions,
-                    "member_roles": member_roles,
-                    "member_orgs": member_orgs,
-                    "ancestor_orgs": ancestor_orgs,
-                    "limitations": limitations,
-                    "raw": {
-                        "member_permissions": permissions_response,
-                        "member_roles": roles_response,
-                    },
+                    "member": member, "member_id": resolved_member_id,
+                    "direct_permissions": response["direct_permissions"],
+                    "role_permissions": response["role_permissions"],
+                    "effective_permissions": None,
+                    "effective_permissions_verified": False,
+                    "limitations": [
+                        "授权记录不等于有效权限或最终允许/拒绝；grant records do not establish an allow/deny decision.",
+                        "未筛除到期成员角色分配、到期授权或停用角色；expired assignments/grants and inactive roles are not filtered.",
+                        "不包含组织主体授权；organization grants are not included.",
+                        "org_id 只筛选角色所属组织，不筛选成员直接授权；org_id filters role organization only, not direct member grants.",
+                    ],
                 },
             )
-        except Exception as e:
-            logger.error(f"Error getting effective permissions for member {member_id or query}: {e}")
-            return ToolResult.error(
-                content=f"Failed to get member effective permissions: {str(e)}",
-                error_code="GET_MEMBER_EFFECTIVE_PERMISSIONS_FAILED",
-            )
+        except Exception as error:
+            return membership_failure(error, "GET_MEMBER_EFFECTIVE_PERMISSIONS_FAILED")
 
     async def remove_member_from_org(self, member_id: str, org_id: str, auth_token: Optional[str] = _UNSET, tenant_id: Optional[int] = _UNSET) -> ToolResult:
         """Remove a member from an organization unit."""
@@ -4723,7 +4427,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response
             )
         except Exception as e:
-            logger.error(f"Error removing member from organization: {e}")
+            logger.error("Membership remove_member_from_org failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to remove member from organization: {str(e)}",
                 error_code="REMOVE_MEMBER_FROM_ORG_FAILED"
@@ -4762,7 +4466,7 @@ class MembershipMCPServer(BaseMCPServer):
                 data=response,
             )
         except Exception as e:
-            logger.error(f"Error creating resource {name}: {e}")
+            logger.error("Membership create_resource failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to create resource: {str(e)}",
                 error_code="CREATE_RESOURCE_FAILED",
@@ -4772,7 +4476,7 @@ class MembershipMCPServer(BaseMCPServer):
         """Build a normalized semantic key for organization names."""
         if not name:
             return ""
-        normalized = re.sub(r"[^a-z0-9\s]", " ", name.lower()).strip()
+        normalized = re.sub(r"[^\w\s]", " ", name.lower()).strip()
         normalized = re.sub(r"\s+", " ", normalized)
         stopwords = {"company", "co", "corp", "corporation", "inc", "llc", "ltd", "limited", "the"}
         tokens = [t for t in normalized.split(" ") if t and t not in stopwords]
@@ -4787,11 +4491,6 @@ class MembershipMCPServer(BaseMCPServer):
         inter = len(a_tokens & b_tokens)
         union = len(a_tokens | b_tokens)
         return inter / union if union else 0.0
-
-    def _role_code_from_name(self, name: str) -> str:
-        """Generate a normalized role code from role name."""
-        raw = re.sub(r"[^A-Za-z0-9]+", "_", (name or "").strip().upper()).strip("_")
-        return raw or "ROLE"
 
     def _safe_mermaid_label(self, value: Any) -> str:
         text = str(value or "").strip()
@@ -4904,31 +4603,6 @@ class MembershipMCPServer(BaseMCPServer):
             "root_org": org_map.get(root_candidates[0]) if root_candidates else None,
         }
 
-    def _build_unique_role_code(self, base_code: str, org_id: int, existing_codes: set) -> str:
-        """
-        Build unique role code under global-unique constraints.
-        Tries BASE -> BASE_{org_id} -> BASE_{org_id}_{n}.
-        """
-        def shrink(code: str) -> str:
-            return code[:64]
-
-        normalized_base = shrink(re.sub(r"[^A-Za-z0-9_]+", "_", (base_code or "ROLE").upper()).strip("_") or "ROLE")
-        if normalized_base not in existing_codes:
-            return normalized_base
-
-        by_org = shrink(f"{normalized_base}_{org_id}")
-        if by_org not in existing_codes:
-            return by_org
-
-        for i in range(2, 1000):
-            candidate = shrink(f"{normalized_base}_{org_id}_{i}")
-            if candidate not in existing_codes:
-                return candidate
-
-        # Last resort: timestamp suffix
-        suffix = datetime.utcnow().strftime("%H%M%S")
-        return shrink(f"{normalized_base}_{org_id}_{suffix}")
-
     def _get_headers(self) -> Dict[str, str]:
         """Get HTTP headers with tenant and auth information."""
         headers = {"Content-Type": "application/json"}
@@ -4986,13 +4660,9 @@ class MembershipMCPServer(BaseMCPServer):
                     return system_token
                 logger.warning("System token exchange succeeded but access_token was missing")
             else:
-                logger.warning(
-                    "System token exchange failed for audit submission: status=%s body=%s",
-                    response.status_code,
-                    response.text,
-                )
+                logger.warning("System token exchange rejected status=%s", response.status_code)
         except Exception as exc:
-            logger.warning("System token exchange failed for audit submission: %s", exc)
+            logger.warning("Membership _resolve_audit_auth_token failed error_type=%s", type(exc).__name__)
 
         return source_token
 
@@ -5095,7 +4765,7 @@ class MembershipMCPServer(BaseMCPServer):
                     raise
 
         except Exception as e:
-            logger.error("Error submitting audit event: %s", e)
+            logger.error("Membership submit_audit_event failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to submit audit event: {str(e)}",
                 error_code="AUDIT_SUBMIT_FAILED"
@@ -5199,7 +4869,7 @@ class MembershipMCPServer(BaseMCPServer):
                     raise
 
         except Exception as e:
-            logger.error("Error submitting audit events batch: %s", e)
+            logger.error("Membership submit_audit_events_batch failed error_type=%s", type(e).__name__)
             return ToolResult.error(
                 content=f"Failed to submit audit events: {str(e)}",
                 error_code="AUDIT_BATCH_SUBMIT_FAILED"

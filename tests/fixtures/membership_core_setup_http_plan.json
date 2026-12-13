@@ -1,0 +1,101 @@
+[
+  {
+    "step": 1,
+    "description": "在组织2下创建名为G52规划验证部门的普通部门",
+    "command": "POST /v2/orgs",
+    "params": {
+      "headers": {
+        "X-Tenant-ID": 1
+      },
+      "body": {
+        "name": "G52规划验证部门",
+        "type": "department",
+        "parentId": 2,
+        "isTemporary": false
+      }
+    }
+  },
+  {
+    "step": 2,
+    "description": "在新部门下创建G52规划验证岗位角色，编制1人，active为true",
+    "command": "POST /v2/roles",
+    "params": {
+      "headers": {
+        "X-Tenant-ID": 1
+      },
+      "body": {
+        "org_id": "$.steps[0].response.body.id",
+        "name": "G52规划验证岗位",
+        "is_position": true,
+        "headcount": 1,
+        "active": true
+      }
+    }
+  },
+  {
+    "step": 3,
+    "description": "创建普通成员g52_planning_only_20261212",
+    "command": "POST /v2/members",
+    "params": {
+      "headers": {
+        "X-Tenant-ID": 1
+      },
+      "body": {
+        "username": "g52_planning_only_20261212",
+        "email": "g52_planning_only_20261212@example.invalid",
+        "fullName": "G52模拟员工",
+        "isVirtual": false
+      }
+    }
+  },
+  {
+    "step": 4,
+    "description": "将新成员归属到新部门",
+    "command": "POST /v2/members/{id}/orgs",
+    "params": {
+      "headers": {
+        "X-Tenant-ID": 1
+      },
+      "path": {
+        "id": "$.steps[2].response.body.id"
+      },
+      "body": {
+        "org_id": "$.steps[0].response.body.id",
+        "relation_type": "primary"
+      }
+    }
+  },
+  {
+    "step": 5,
+    "description": "为新成员分配G52规划验证岗位角色",
+    "command": "POST /v2/members/{id}/roles",
+    "params": {
+      "headers": {
+        "X-Tenant-ID": 1
+      },
+      "path": {
+        "id": "$.steps[2].response.body.id"
+      },
+      "body": {
+        "role_id": "$.steps[1].response.body.id",
+        "org_id": "$.steps[0].response.body.id"
+      }
+    }
+  },
+  {
+    "step": 6,
+    "description": "核验新成员对resource=member、action=read的实际鉴权结果，org_id仅作审计上下文",
+    "command": "POST /v2/authz/check",
+    "params": {
+      "headers": {
+        "X-Tenant-ID": 1
+      },
+      "body": {
+        "resource": "member",
+        "action": "read",
+        "on_behalf_of": "$.steps[2].response.body.id",
+        "org_id": "$.steps[0].response.body.id"
+      }
+    }
+  }
+]

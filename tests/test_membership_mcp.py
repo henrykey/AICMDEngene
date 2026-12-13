@@ -131,7 +131,7 @@ class TestMembershipMCPServer:
             {
                 "data": [
                     {"id": 1, "username": "admin", "fullName": "System Administrator", "email": "admin@joinkey.com"}
-                ]
+                ], "meta": {"total": 1}
             },
             {
                 "id": 1,
@@ -206,7 +206,7 @@ class TestMembershipMCPServer:
             "create_member",
             username="newuser",
             email="new@example.com",
-            is_virtual=True
+            is_virtual=True, agent_type="assistant", owner_member_id=19
         , auth_token="test_token", tenant_id=1)
 
         assert result.is_error is False
@@ -218,14 +218,14 @@ class TestMembershipMCPServer:
         """Test successful update_member call."""
         mock_execute.return_value = {
             "id": "123",
-            "username": "updateduser",
+            "fullName": "Updated Employee",
             "email": "updated@example.com"
         }
 
         result = await self.mcp.execute_tool(
             "update_member",
             member_id="123",
-            username="updateduser"
+            full_name="Updated Employee"
         , auth_token="test_token", tenant_id=1)
 
         assert result.is_error is False
@@ -277,12 +277,12 @@ class TestMembershipMCPServer:
             {
                 "data": [
                     {"id": 1, "username": "admin", "fullName": "System Administrator"}
-                ]
+                ], "meta": {"total": 1}
             },
             {
                 "data": [
                     {"id": 9, "name": "System Administrator", "code": "SYS_ADMIN"}
-                ]
+                ], "meta": {"total": 1}
             },
             {"success": True},
         ]
@@ -331,7 +331,7 @@ class TestMembershipMCPServer:
             {
                 "data": [
                     {"id": 12, "name": "Engineering", "code": "ENG"}
-                ]
+                ], "meta": {"total": 1}
             },
             {
                 "id": 12,
@@ -354,7 +354,7 @@ class TestMembershipMCPServer:
             {
                 "data": [
                     {"id": 9, "name": "System Administrator", "code": "SYS_ADMIN"}
-                ]
+                ], "meta": {"total": 1}
             },
             [
                 {"id": 1001, "code": "HOST_LOGIN", "resource": "host", "action": "login"}
@@ -376,12 +376,12 @@ class TestMembershipMCPServer:
 
     @patch('src.services.http_client.HTTPClient.execute')
     async def test_get_member_effective_permissions_success(self, mock_execute):
-        """Test get_member_effective_permissions aggregates direct and role permissions."""
+        """Test member permission records are returned without effective authorization claims."""
         mock_execute.side_effect = [
             {
                 "data": [
                     {"id": 1, "username": "admin", "fullName": "System Administrator"}
-                ]
+                ], "meta": {"total": 1}
             },
             {
                 "id": 1,
@@ -403,20 +403,6 @@ class TestMembershipMCPServer:
                     }
                 ],
             },
-            [
-                {"role": {"id": 9, "name": "System Administrator"}, "org_id": 12}
-            ],
-            {
-                "data": [
-                    {"id": 12, "name": "Engineering", "parentId": 2}
-                ]
-            },
-            {
-                "data": [
-                    {"id": 12, "name": "Engineering", "parentId": 2},
-                    {"id": 2, "name": "Headquarters", "parentId": None},
-                ]
-            },
         ]
 
         result = await self.mcp.execute_tool(
@@ -429,8 +415,10 @@ class TestMembershipMCPServer:
         assert result.is_error is False
         assert result.data["member_id"] == "1"
         assert len(result.data["direct_permissions"]) == 1
-        assert len(result.data["effective_permissions"]) == 2
-        assert result.data["ancestor_orgs"][0]["name"] == "Headquarters"
+        assert result.data["effective_permissions"] is None
+        assert result.data["effective_permissions_verified"] is False
+        assert len(result.data["role_permissions"]) == 1
+        assert mock_execute.await_count == 3
         assert result.data["limitations"]
 
     @patch('src.services.http_client.HTTPClient.execute')
@@ -464,7 +452,8 @@ class TestMembershipMCPServer:
         result = await self.mcp.execute_tool("list_members", auth_token="test_token", tenant_id=1)
 
         assert result.is_error is True
-        assert "Failed to list members" in result.content
+        assert result.data["failure"]["kind"] == "unknown"
+        assert "API Error" not in result.content
         assert result.error_code == "LIST_MEMBERS_FAILED"
 
     async def test_mcp_get_info(self):

@@ -1,0 +1,158 @@
+{
+  "plan": [
+    {
+      "step": 1,
+      "description": "查询成员列表以定位模拟成员 ai_member_20261213_a 的 ID",
+      "command": "GET /v2/members",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "keyword": "ai_member_20261213_a",
+          "page": 1,
+          "page_size": 20
+        }
+      }
+    },
+    {
+      "step": 2,
+      "description": "查询角色列表以定位启用的普通 User 角色（名称为 USER）",
+      "command": "GET /v2/roles",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "active": true,
+          "lang": "zh"
+        }
+      }
+    },
+    {
+      "step": 3,
+      "description": "为成员分配 USER 角色",
+      "command": "POST /v2/roles/grant",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "body": {
+          "member_id": "$.steps[0].response.data[?(@.username == 'ai_member_20261213_a')].id",
+          "role_id": "$.steps[1].response.data[?(@.name == 'USER' && @.active == true)].id"
+        }
+      }
+    },
+    {
+      "step": 4,
+      "description": "激活成员状态",
+      "command": "POST /v2/members/{id}/activate",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_member_20261213_a')].id"
+        }
+      }
+    },
+    {
+      "step": 5,
+      "description": "查询成员列表确认状态为 active",
+      "command": "GET /v2/members",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "keyword": "ai_member_20261213_a",
+          "page": 1,
+          "page_size": 20
+        }
+      }
+    },
+    {
+      "step": 6,
+      "description": "查询成员角色列表确认 USER 角色已关联",
+      "command": "GET /v2/members/{id}/roles",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_member_20261213_a')].id"
+        }
+      }
+    },
+    {
+      "step": 7,
+      "description": "查询成员归属组织确认默认归属保持不变",
+      "command": "GET /v2/members/{id}/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_member_20261213_a')].id"
+        }
+      }
+    }
+  ],
+  "goalReview": {
+    "covered": true,
+    "requirements": [
+      {
+        "verification_kind": "query",
+        "requirement": "定位模拟成员 ai_member_20261213_a 的 ID",
+        "steps": [
+          1
+        ]
+      },
+      {
+        "verification_kind": "query",
+        "requirement": "定位本租户中已启用且名称为 USER 的普通角色 ID",
+        "steps": [
+          2
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "将 USER 角色分配给该模拟成员，复用现有角色，不创建新角色",
+        "steps": [
+          3
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "将该模拟成员的全局状态激活为 active",
+        "steps": [
+          4
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "确认成员状态已变为 active",
+        "steps": [
+          5
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "确认 USER 角色已成功关联到该成员",
+        "steps": [
+          6
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "确认成员的基本资料及系统默认非激活组织归属保持不变，未加入真实业务部门或分配岗位",
+        "steps": [
+          7
+        ]
+      }
+    ],
+    "missing_requirements": [],
+    "unrequested_steps": [],
+    "question": null
+  }
+}

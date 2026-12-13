@@ -39,6 +39,22 @@
 - PDF2MD calculation-sheet offline contracts: `.venv/bin/python -m pytest -q --no-cov tests/test_pdf2md_calculation_sheet.py` (source-bound fixtures and provider stubs).
 - PDF2MD calculation processing/continuation offline contracts: `.venv/bin/python -m pytest -q --no-cov tests/test_pdf2md_calculation_processing.py` (shared synthetic fixture, identity/mode/budget and image transport stubs).
 
+- Membership direct-read lifecycle offline contracts: `.venv/bin/python -m pytest --no-cov tests/test_direct_execution_lifecycle.py tests/test_direct_goal_coverage.py tests/test_planning_identity.py tests/test_membership_permission_records.py` (in-memory persistence, provider and tool stubs; no infrastructure).
+
+- Membership setup negative boundaries: `.venv/bin/python -m pytest --no-cov tests/test_member_setup_negative_boundaries.py tests/test_membership_directory_lookup.py tests/test_membership_mcp_contracts.py` (complete directory, empty scope, ambiguity and permission fixtures; no business writes).
+
+- Membership lost-write and restart isolation: `RUN_SYSTEM_COMMAND_MONGO_TEST=1 .venv/bin/python -m pytest --no-cov tests/test_write_reconciliation_transport_mongo.py tests/test_write_restart_process_mongo.py` (UUID remote task databases, in-memory business fixtures and temporary loopback HTTP test server; no real business writes).
+
+- Membership retrieved-command format recovery: `.venv/bin/python -m pytest --no-cov tests/test_retrieved_command_selection.py tests/test_membership_planning_format_recovery.py tests/test_command_search_intent.py tests/test_membership_skill_planning.py tests/test_draft_repair_phase.py` (model stubs;one same-catalog correction,invalid identifiers remain rejected,no provider calls).
+
+- Membership concrete member permission grants: `.venv/bin/python -m pytest --no-cov tests/test_permission_grant_outcomes.py tests/test_permission_grant_evidence.py`; `RUN_SYSTEM_COMMAND_MONGO_TEST=1 .venv/bin/python -m pytest --no-cov tests/test_permission_grant_transport_mongo.py` (scoped grant/definition readback and authoritative decision fixtures, real HTTPClient and UUID task Mongo; no real grants or provider calls).
+
+- Membership full core setup transport: `RUN_SYSTEM_COMMAND_MONGO_TEST=1 .venv/bin/python -m pytest --no-cov tests/test_core_setup_transport_mongo.py` (six-step synthetic model plan, real HTTPClient, UUID remote task Mongo, in-memory department/position/member state; no real business writes).
+
+- Membership configured planning deadlines: `.venv/bin/python -m pytest --no-cov tests/test_membership_planning_budget.py tests/test_membership_llm_client.py tests/test_execution_lifecycle.py`; `RUN_SYSTEM_COMMAND_MONGO_TEST=1 .venv/bin/python -m pytest --no-cov tests/test_automatic_recovery_mongo.py` (provider metadata/model stubs, UUID remote task databases, no business writes).
+
+- Membership assistant privacy and ownership: `.venv/bin/python -m pytest --no-cov tests/test_assistant_log_privacy.py`; `RUN_SYSTEM_COMMAND_MONGO_TEST=1 .venv/bin/python -m pytest --no-cov tests/test_task_security_audit_mongo.py` (synthetic private markers, UUID task databases, no model or real business operations).
+
 ## Commit & Pull Request Guidelines
 - Commit history is lightweight and sentence-case (e.g., "Release v1.0.0..."). Keep summaries short and clear.
 - PRs should include a brief summary, testing notes, and screenshots for UI changes.

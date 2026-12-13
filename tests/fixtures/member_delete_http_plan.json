@@ -1,0 +1,88 @@
+{
+  "plan": [
+    {
+      "step": 1,
+      "description": "查询成员ID 21的详细信息，确认其用户名是否为 'ai_member_20261213_a'，以确保删除目标正确。",
+      "command": "GET /v2/members/{id}",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": 21
+        }
+      }
+    },
+    {
+      "step": 2,
+      "description": "执行物理删除操作，删除成员ID 21。此操作将永久移除该成员及其组织归属关系。",
+      "command": "DELETE /v2/members/{id}",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": 21
+        }
+      }
+    },
+    {
+      "step": 3,
+      "description": "按用户名 'ai_member_20261213_a' 查询成员列表，确认该成员在目录中已不存在。",
+      "command": "GET /v2/members",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "keyword": "ai_member_20261213_a",
+          "page": 1,
+          "page_size": 20
+        }
+      }
+    }
+  ],
+  "goalReview": {
+    "covered": true,
+    "requirements": [
+      {
+        "verification_kind": "query",
+        "requirement": "确认成员ID 21的用户名为 'ai_member_20261213_a' 以验证删除目标",
+        "steps": [
+          1
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "物理删除成员ID 21",
+        "steps": [
+          2
+        ]
+      },
+      {
+        "verification_kind": "query",
+        "requirement": "删除后按用户名 'ai_member_20261213_a' 查询成员目录确认其不存在",
+        "steps": [
+          3
+        ]
+      },
+      {
+        "verification_kind": "query",
+        "requirement": "核对能够读取的组织、角色关联清理结果",
+        "steps": [
+          3
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "不删除任何组织、角色定义、权限定义或真实人员",
+        "steps": [
+          2
+        ]
+      }
+    ],
+    "missing_requirements": [],
+    "unrequested_steps": [],
+    "question": null
+  }
+}

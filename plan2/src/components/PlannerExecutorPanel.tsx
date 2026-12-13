@@ -1,5 +1,6 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { api } from '../lib/api';
+import { taskActionError } from '../lib/taskFeedback';
 import { useTask } from '../contexts/TaskContext';
 import MCPSelector from './MCPSelector';
 import ExecutionResultRenderer from './ExecutionResultRenderer';
@@ -176,13 +177,38 @@ interface ExecutionStep {
 }
 
 interface ExecutionResponse {
+    current_task_revision?: number;
+    task_state?: string;
     execution_id: string;
     status: string;
     total_steps: number;
     started_at: string;
 }
 
+interface GoalOutcome {
+    status: string;
+    requirements: { requirement: string; status: string }[];
+}
+
 interface ExecutionDetail {
+    verification?: { goal?: GoalOutcome };
+    successor_execution_id?: string;
+    task_response?: import('../contexts/TaskContext').PlanResponse;
+    recovery?: { action?: string; reason?: string; message?: string };
+    can_continue_task?: boolean;
+    cancel_requested?: boolean;
+    task_id?: string;
+    current_task_revision?: number;
+    task_state?: string;
+    repair_attempts?: number;
+    max_repairs?: number;
+    can_resume?: boolean;
+    can_reconcile?: boolean;
+    attempts?: number;
+    max_attempts?: number;
+    global_timeout?: number;
+    repair_timeout_seconds?: number;
+    lease_until?: string;
     execution_id: string;
     status: string;
     total_steps: number;
@@ -238,26 +264,44 @@ interface ExecutionDetail {
 }
 
 const PlannerExecutorPanel: React.FC = () => {
-    const { currentPlanResponse, setCurrentPlanResponse, conversationHistory, setConversationHistory } = useTask();
+    const { currentPlanResponse, setCurrentPlanResponse, conversationHistory, setConversationHistory,
+        taskViewVersion, isCurrentTaskView, isRestoringTask, taskReadError } = useTask();
+    const viewIsCurrent = () => isCurrentTaskView(taskViewVersion);
     const [executionSteps, setExecutionSteps] = useState<ExecutionStep[]>([]);
     const [isExecuting, setIsExecuting] = useState(false);
     const [executionId, setExecutionId] = useState<string | null>(null);
     const [executionStatus, setExecutionStatus] = useState<string | null>(null);
     const [error, setError] = useState('');
     const [executionError, setExecutionError] = useState<string | null>(null);
+    const [goalOutcome, setGoalOutcome] = useState<GoalOutcome | null>(null);
     const [executionSummary, setExecutionSummary] = useState<ExecutionDetail['userSummary'] | null>(null);
     const [showDebugDetails, setShowDebugDetails] = useState(false);
     const [repairHint, setRepairHint] = useState<ExecutionDetail['repairHint'] | null>(null);
     const [originalGoal, setOriginalGoal] = useState<string | null>(null);
     const [repairGuidance, setRepairGuidance] = useState('');
+    const [canReconcile, setCanReconcile] = useState(false);
+    const [recoveryMessage, setRecoveryMessage] = useState('');
+    const [cancelRequested, setCancelRequested] = useState(false);
+    const [isCancelling, setIsCancelling] = useState(false);
     const [isRepairing, setIsRepairing] = useState(false);
+    const repairRequest = useRef<{ key: string; id: string } | null>(null);
+    const [repairBudget, setRepairBudget] = useState<{ attempts: number; maximum: number } | null>(null);
+    const [runBudget, setRunBudget] = useState<{ attempts: number; maximum: number } | null>(null);
+    const [stepTimeLimit, setStepTimeLimit] = useState<number | null>(null);
+    const [repairTimeLimit, setRepairTimeLimit] = useState<number | null>(null);
+    const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const pollingGeneration = useRef(0);
+    useEffect(() => () => {
+        pollingGeneration.current += 1;
+        if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
+    }, []);
     const postedExecutionResultsRef = useRef<Set<string>>(new Set());
 
     // Helper to detect if current goal is Chinese
     // Check multiple sources: originalGoal, question, userPlan summary, or last user message in conversation
     const isChinese = useMemo(() => {
         const goalText =
-            originalGoal ||
+            currentPlanResponse?.taskGoal || originalGoal ||
             currentPlanResponse?.question ||
             currentPlanResponse?.userPlan?.summary ||
             currentPlanResponse?.user_plan?.summary ||
@@ -269,89 +313,126 @@ const PlannerExecutorPanel: React.FC = () => {
 
     // Initialize steps from plan response
     useEffect(() => {
-        if (currentPlanResponse?.plan) {
-            const stepsWithStatus = currentPlanResponse.plan.map((step, index) => ({
-                ...step,
-                displayStep: index + 1,
-                status: 'pending' as const,
-                result: undefined,
-                error: undefined
-            }));
-            setExecutionSteps(stepsWithStatus);
-            setExecutionId(null);
-            setExecutionStatus(null);
-            setExecutionSummary(null);
-            setRepairHint(null);
-            setOriginalGoal(null);
-            setRepairGuidance('');
-            postedExecutionResultsRef.current.clear();
-            setShowDebugDetails(false);
+        pollingGeneration.current += 1;
+        if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
+        setRunBudget(null);
+        setStepTimeLimit(null);
+        setRepairTimeLimit(null);
+        setRepairBudget(null);
+        setIsRepairing(false); setError(''); setExecutionError(null); repairRequest.current = null;
+        setIsExecuting(false);
+        setCanReconcile(false);
+        setCancelRequested(false);
+        setIsCancelling(false);
+        setRecoveryMessage('');
+        setExecutionSteps((currentPlanResponse?.plan || []).map((step, index) => ({
+            ...step, displayStep: index + 1, status: 'pending' as const, result: undefined, error: undefined,
+        })));
+        setExecutionId(null);
+        setExecutionStatus(null);
+        setExecutionSummary(null);
+        setGoalOutcome(null);
+        setRepairHint(null);
+        setOriginalGoal(null);
+        setRepairGuidance('');
+        postedExecutionResultsRef.current.clear();
+        setShowDebugDetails(false);
+        if (currentPlanResponse?.executionId && (currentPlanResponse.autoContinue || !['awaiting_confirmation', 'waiting_user', 'failed'].includes(currentPlanResponse.taskState || ''))) {
+            setExecutionId(currentPlanResponse.executionId);
+            setIsExecuting(true);
+            pollExecutionDetails(currentPlanResponse.executionId);
         }
-    }, [currentPlanResponse]);
+    }, [currentPlanResponse?.taskId, currentPlanResponse?.plan, taskViewVersion]);
 
-    const executePlan = async (plan: any[], goal?: string | null) => {
-        const tenantId = localStorage.getItem('tenantId');
-        const token = localStorage.getItem('token');
-        const payload = {
-            plan,
-            global_timeout: 60,
-            goal: goal || undefined,
-            tenant_id: tenantId ? parseInt(tenantId) : undefined,
-            auth_token: token || undefined
-        };
-        const res = await api.post<ExecutionResponse>('/executions/', payload);
+    const executePlan = async () => {
+        if (!currentPlanResponse?.taskId || !currentPlanResponse.taskRevision) {
+            throw new Error('请重新规划并确认当前任务后再执行。');
+        }
+        const res = await api.post<ExecutionResponse>('/executions/', {
+            taskId: currentPlanResponse.taskId,
+            taskRevision: currentPlanResponse.taskRevision,
+            global_timeout: 60
+        });
         return res.data;
     };
 
     const handleExecuteAll = async () => {
-        if (!currentPlanResponse?.plan || executionSteps.length === 0) return;
+        if (!currentPlanResponse?.plan || executionSteps.length === 0 || currentPlanResponse.goalReview?.covered === false) return;
 
         setIsExecuting(true);
         setError('');
         setExecutionError(null);
 
         try {
-            // Get goal from: 1) originalGoal state, 2) last user message in conversation history
-            const goalForExecution =
-                originalGoal ||
-                [...conversationHistory].reverse().find((msg) => msg.role === 'user')?.content ||
-                null;
-            console.log('[Bilingual] Executing with goal:', goalForExecution?.substring(0, 100));
-            const result = await executePlan(currentPlanResponse.plan, goalForExecution);
+            const result = await executePlan();
+            if (!viewIsCurrent()) return;
             setExecutionId(result.execution_id);
             setExecutionStatus('started');
+            setCurrentPlanResponse(previous => previous ? { ...previous,
+                taskRevision: result.current_task_revision ?? (previous.taskRevision || 0) + 1,
+                taskState: result.task_state || 'running', executionId: result.execution_id } : previous);
             setRepairHint(null);
 
             // Start polling for execution details
             pollExecutionDetails(result.execution_id);
         } catch (err: any) {
-            setError(err.response?.data?.error_message || err.message || 'Failed to execute tasks');
+            if (!viewIsCurrent()) return;
+            setError(taskActionError(err, '暂时无法启动任务，请刷新状态后重试。'));
             setIsExecuting(false);
         }
     };
 
     const pollExecutionDetails = async (execId: string) => {
+        if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
+        const generation = pollingGeneration.current;
+        let polling = false;
         const interval = setInterval(async () => {
+            if (polling) return;
+            polling = true;
             try {
                 const res = await api.get<ExecutionDetail>(`/executions/${execId}`);
                 const data = res.data;
-
-                // Debug: log execution details
-                console.log('Execution poll result:', {
-                    execution_id: data.execution_id,
-                    status: data.status,
-                    steps_count: data.steps?.length,
-                    steps: data.steps?.map((s: any) => ({
-                        step_number: s.step_number,
-                        status: s.status,
-                        has_result_content: !!s.result_content,
-                        result_content: s.result_content?.substring(0, 100),
-                        has_response_data: !!s.response_data,
-                    }))
-                });
+                if (generation !== pollingGeneration.current || !viewIsCurrent()) {
+                    clearInterval(interval);
+                    return;
+                }
+                const response = data.task_response;
+                if (response && (data.successor_execution_id || response.type === 'clarification_needed' || response.type === 'planning_failed' || response.taskState === 'awaiting_confirmation') &&
+                    (response.taskRevision !== currentPlanResponse?.taskRevision || response.taskState !== currentPlanResponse?.taskState || response.executionId !== currentPlanResponse?.executionId || response.autoContinue !== currentPlanResponse?.autoContinue)) {
+                    clearInterval(interval);
+                    setCurrentPlanResponse(response);
+                    const message = response.question || response.assistantMessage;
+                    if (message) setConversationHistory(previous => [...previous, { role: 'assistant', content: message }]);
+                    return;
+                }
+                if (data.can_continue_task && data.task_id && data.current_task_revision !== undefined) {
+                    try {
+                        await api.post(`/tasks/${data.task_id}/continue`, { revision: data.current_task_revision });
+                    } catch (error: any) {
+                        if (error.response?.status !== 409) throw error;
+                    }
+                    return;
+                }
+                setRecoveryMessage(data.status === 'completed' && data.recovery?.action === 'verifying_results'
+                    ? '只读核验已结束，请查看逐项结果。' : data.recovery?.message || '');
+                if (data.attempts !== undefined) setRunBudget({ attempts: data.attempts, maximum: data.max_attempts ?? 3 });
+                setStepTimeLimit(data.global_timeout ?? null);
+                setRepairTimeLimit(data.repair_timeout_seconds ?? null);
+                if (data.can_resume) {
+                    try {
+                        await api.post(`/executions/${execId}/resume`);
+                    } catch (error: any) {
+                        if (error.response?.status !== 409) throw error;
+                    }
+                    if (!viewIsCurrent() || generation !== pollingGeneration.current) return;
+                    setExecutionStatus('running');
+                    setExecutionError(null);
+                    return;
+                }
 
                 // Update steps with status and results
-                const updatedSteps = executionSteps.map((step, index) => {
+                const updatedSteps = (currentPlanResponse?.plan || []).map((definition, index) => {
+                    const step: ExecutionStep = { ...definition, displayStep: index+1, status: 'pending' };
                     const execStep = data.steps.find(s => (s.step_number ?? s.step) === index + 1);
                     if (execStep) {
                         return {
@@ -369,9 +450,10 @@ const PlannerExecutorPanel: React.FC = () => {
                 setExecutionSteps(updatedSteps);
                 setExecutionStatus(data.status);
                 const normalizedSummary = normalizeExecutionSummary(data.userSummary ?? data.user_summary);
-                console.log('[Bilingual] Execution poll - userSummary from API:', data.userSummary ?? data.user_summary);
-                console.log('[Bilingual] Normalized summary:', normalizedSummary);
                 setExecutionSummary(normalizedSummary);
+                setGoalOutcome(data.verification?.goal || null);
+                setCanReconcile(data.can_reconcile === true);
+                setCancelRequested(data.cancel_requested === true);
                 setRepairHint((data.repairHint ?? data.repair_hint ?? null) as any);
                 setOriginalGoal(data.originalGoal ?? data.original_goal ?? null);
                 if (data.error_message) {
@@ -396,35 +478,30 @@ const PlannerExecutorPanel: React.FC = () => {
                     }
                 }
 
+                if (data.task_id && data.current_task_revision !== undefined && data.task_state) {
+                    setCurrentPlanResponse(previous => previous && previous.taskId === data.task_id ? {
+                        ...previous, taskRevision: data.current_task_revision, taskState: data.task_state, autoContinue: data.task_response?.autoContinue === true,
+                    } : previous);
+                    setRepairBudget({ attempts: data.repair_attempts || 0, maximum: data.max_repairs || 2 });
+                }
                 // Stop polling if execution is complete
-                if (['completed', 'failed', 'partial_failed', 'timeout', 'rollback'].includes(data.status)) {
+                if (['completed', 'failed', 'partial_failed', 'timeout', 'needs_review', 'rollback', 'cancelled'].includes(data.status) && !data.task_response?.autoContinue && !['running', 'cancelling', 'recovering', 'planning'].includes(data.task_state || '')) {
                     clearInterval(interval);
                     setIsExecuting(false);
 
                     // Add execution result to conversation history when completed
-                    if (data.status === 'completed' || data.status === 'partial_failed') {
+                    if (['completed', 'partial_failed', 'failed', 'timeout', 'needs_review', 'rollback', 'cancelled'].includes(data.status)) {
                         let resultContent = '';
 
                         // Build result from step results - focus on final outcome, not intermediate steps
                         const completedSteps = data.steps?.filter(s => s.status === 'completed' || s.status === 'success') || [];
 
-                        // Debug: log completed steps
-                        console.log('[Result] Completed steps:', completedSteps.length);
-                        console.log('[Result] Steps data:', completedSteps.map(s => ({
-                            step: s.step_number || s.step,
-                            command: s.command,
-                            has_response_data: !!s.response_data,
-                            response_keys: s.response_data ? Object.keys(s.response_data) : [],
-                            permissions: s.response_data?.permissions ? Array.isArray(s.response_data.permissions) : false,
-                        })));
-
-                        if (completedSteps.length > 0) {
+                        if (completedSteps.length > 0 && data.status === 'completed') {
                             const stepResults: string[] = [];
                             for (const step of completedSteps) {
                                 if (step.response_data) {
                                     // Extract meaningful data from response_data
                                     const rd = step.response_data;
-                                    console.log('[Result] Processing step:', step.command, 'response_data keys:', Object.keys(rd));
 
                                     // Check for permissions in response_data.data.permissions (MCP tool result structure)
                                     const permissions = rd?.data?.permissions || rd?.permissions;
@@ -434,7 +511,6 @@ const PlannerExecutorPanel: React.FC = () => {
                                         const goalText = (data.originalGoal ?? data.original_goal ?? originalGoal) || '';
                                         const hasChinese = /[\u4e00-\u9fff]/.test(goalText);
                                         const isChinese = hasChinese;
-                                        console.log('[Result] Language detection:', { goalText: goalText.substring(0, 50), hasChinese, isChinese });
 
                                         // Format permissions as a readable list
                                         const permissionList = permissions.map((p: any) => {
@@ -448,116 +524,123 @@ const PlannerExecutorPanel: React.FC = () => {
                                         const resultText = isChinese
                                             ? `**找到 ${permissions.length} 个权限：**\n${permissionList}`
                                             : `**Found ${permissions.length} permission(s):**\n${permissionList}`;
-                                        console.log('[Result] Added permission result:', resultText.substring(0, 100));
                                         stepResults.push(resultText);
                                     } else if (rd.matched_role || rd.matched_member) {
-                                        // Skip intermediate resolution steps
-                                        console.log('[Result] Skipping intermediate resolution step');
                                         continue;
                                     } else if (rd.data && Array.isArray(rd.data) && rd.data.length > 0 && !permissions) {
-                                        // Skip generic list results (like list_roles, list_members) unless it's the final answer
-                                        console.log('[Result] Skipping generic list result, data length:', rd.data.length);
                                         continue;
-                                    } else {
-                                        console.log('[Result] Step has response_data but no permissions:', {
-                                            has_data_permissions: !!rd?.data?.permissions,
-                                            has_direct_permissions: !!rd?.permissions,
-                                            response_keys: Object.keys(rd)
-                                        });
                                     }
                                 }
                             }
                             if (stepResults.length > 0) {
                                 resultContent = stepResults.join('\n\n');
-                                console.log('[Result] Final resultContent:', resultContent.substring(0, 200));
                             } else {
-                                console.log('[Result] No stepResults accumulated');
                                 const finalStep = [...completedSteps]
                                     .reverse()
                                     .find((step) => step.result_content || step.response_data || step.result);
                                 if (finalStep) {
                                     resultContent = formatGenericExecutionResult(finalStep, isChinese).trim();
-                                    console.log('[Result] Generic resultContent:', resultContent.substring(0, 200));
                                 }
                             }
                         }
 
+                        const summary = data.userSummary || data.user_summary;
+                        if (summary) {
+                            resultContent = [summary.headline, summary.summary, resultContent].filter(Boolean).join('\n\n');
+                        }
                         if (resultContent.trim() && !postedExecutionResultsRef.current.has(data.execution_id)) {
                             postedExecutionResultsRef.current.add(data.execution_id);
                             setConversationHistory((previous) => [
                                 ...previous,
                                 { role: 'assistant', content: resultContent.trim() }
                             ]);
-                        } else {
-                            console.log('[Result] No resultContent to add');
                         }
                     }
                 }
             } catch (err) {
-                console.error('Failed to fetch execution details:', err);
+                if (!viewIsCurrent() || generation !== pollingGeneration.current) return;
+                console.error('Failed to fetch execution details');
                 clearInterval(interval);
                 setIsExecuting(false);
+            } finally {
+                polling = false;
             }
         }, 2000); // Poll every 2 seconds
+        pollingIntervalRef.current = interval;
+    };
+
+    const handleCancel = async () => {
+        if (!currentPlanResponse?.taskId || currentPlanResponse.taskRevision === undefined || cancelRequested) return;
+        const generation = pollingGeneration.current;
+        setIsCancelling(true);
+        setError('');
+        try {
+            const response = await api.post<any>(`/tasks/${currentPlanResponse.taskId}/cancel`, {
+                revision: currentPlanResponse.taskRevision,
+            });
+            if (generation !== pollingGeneration.current || !viewIsCurrent()) return;
+            setCancelRequested(true);
+            setCurrentPlanResponse(previous => previous ? { ...previous,
+                taskRevision: response.data.revision, taskState: response.data.status } : previous);
+        } catch (error: any) {
+            if (generation === pollingGeneration.current && viewIsCurrent()) setError(taskActionError(error, '取消结果待确认，请查看当前任务状态。'));
+        } finally {
+            if (generation === pollingGeneration.current && viewIsCurrent()) setIsCancelling(false);
+        }
+    };
+
+    const handleReconcile = async () => {
+        if (!executionId || !canReconcile || isExecuting) return;
+        setIsExecuting(true);
+        setError('');
+        try {
+            await api.post(`/executions/${executionId}/reconcile`);
+            if (!viewIsCurrent()) return;
+            setCanReconcile(false);
+            setExecutionError(null);
+            setExecutionStatus('running');
+            pollExecutionDetails(executionId);
+        } catch (error: any) {
+            if (!viewIsCurrent()) return;
+            setError(taskActionError(error, '暂时无法核对执行结果，请稍后重试。'));
+            setIsExecuting(false);
+        }
     };
 
     const handleRepair = async () => {
-        if (!executionId || !repairHint?.recoverable) return;
+        if (!executionId || !repairHint?.recoverable || !currentPlanResponse?.taskId) return;
+        const generation = pollingGeneration.current;
         setIsRepairing(true);
         setError('');
         try {
-            const goalFromContext =
-                originalGoal ||
-                [...conversationHistory].reverse().find((item) => item.role === 'user')?.content ||
-                '';
-            const repairPayload = {
-                goal: goalFromContext,
-                guidance: repairGuidance || undefined,
-                conversationHistory: conversationHistory,
-            };
-            const res = await api.post<any>(`/executions/${executionId}/repair`, repairPayload);
-            const repaired = res.data;
-            const nextResponse = {
-                type: repaired.type || 'repair_plan_ready',
-                confidence: repaired.confidence ?? currentPlanResponse?.confidence ?? 0,
-                plan: repaired.repairedPlan || repaired.repaired_plan || [],
-                assistantMessage: repaired.repairPlanDescription || repaired.repair_plan_description || repaired.repairSummary,
-                userPlan: {
-                    headline: isChinese ? '我已根据你的提示修复方案' : 'I have repaired the plan based on your guidance',
-                    summary: repaired.repairPlanDescription || repaired.repair_plan_description || (isChinese ? '我会按修复后的方案继续执行。' : 'I will continue executing with the repaired plan.'),
-                    steps: [],
-                    nextAction: isChinese ? '系统将继续按修复后的方案执行。' : 'The system will continue executing with the repaired plan.',
-                    debugHint: isChinese ? '调试详情中会保留修复后的工具选择和步骤。' : 'Debug details retain the repaired tool selections and steps.',
-                },
-                retrievalDiagnostics: currentPlanResponse?.retrievalDiagnostics,
-                resolvedMode: currentPlanResponse?.resolvedMode,
-                llmSummary: currentPlanResponse?.llmSummary || currentPlanResponse?.llm_summary,
-            };
-            setCurrentPlanResponse(nextResponse as any);
-            if (repairGuidance.trim()) {
-                setConversationHistory([
-                    ...conversationHistory,
-                    { role: 'user', content: repairGuidance.trim() },
-                    { role: 'assistant', content: repaired.repairSummary || '我已根据你的提示重建执行计划。' },
-                ]);
+            const guidance = repairGuidance.trim() || '请继续完成未完成的工作；资料不足时请问我。';
+            const key = JSON.stringify([currentPlanResponse.taskId, currentPlanResponse.taskRevision, guidance]);
+            if (repairRequest.current?.key !== key) {
+                repairRequest.current = { key, id: Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                    byte => byte.toString(16).padStart(2, '0')).join('') };
             }
+            const res = await api.post<any>('/tasks/', {
+                taskId: currentPlanResponse.taskId, taskRevision: currentPlanResponse.taskRevision,
+                goal: guidance, requestId: repairRequest.current.id,
+            });
+            if (generation !== pollingGeneration.current || !viewIsCurrent()) return;
+            repairRequest.current = null;
+            const response = res.data;
+            setCurrentPlanResponse(response);
+            setConversationHistory(previous => [...previous,
+                { role: 'user', content: guidance },
+                { role: 'assistant', content: response.question || response.assistantMessage || '剩余方案已保存，请确认后继续。' },
+            ]);
             setExecutionId(null);
             setExecutionStatus(null);
             setExecutionError(null);
             setRepairHint(null);
             setRepairGuidance('');
-            const repairedPlan = repaired.repairedPlan || repaired.repaired_plan || [];
-            if (Array.isArray(repairedPlan) && repairedPlan.length > 0) {
-                setIsExecuting(true);
-                const executeResult = await executePlan(repairedPlan, goalFromContext);
-                setExecutionId(executeResult.execution_id);
-                setExecutionStatus('started');
-                pollExecutionDetails(executeResult.execution_id);
-            }
         } catch (err: any) {
-            setError(err.response?.data?.detail || err.message || 'Failed to repair execution');
+            if (!viewIsCurrent()) return;
+            setError(taskActionError(err, '暂时无法调整方案，请稍后重试。'));
         } finally {
-            setIsRepairing(false);
+            if (viewIsCurrent()) setIsRepairing(false);
         }
     };
 
@@ -566,6 +649,8 @@ const PlannerExecutorPanel: React.FC = () => {
     const llmSummary = normalizeLlmSummary(currentPlanResponse);
     const retrievalDiagnostics = currentPlanResponse?.retrievalDiagnostics;
     const resolvedMode = currentPlanResponse?.resolvedMode ?? 'cmdengine';
+    // Global preferences configure future plans, not a saved task's execution.
+    const mcpPreferences = currentPlanResponse?.taskId ? null : <MCPSelector />;
     const summaryCard = executionSummary ?? (userPlan ? {
         headline: userPlan.headline,
         summary: userPlan.summary,
@@ -574,6 +659,22 @@ const PlannerExecutorPanel: React.FC = () => {
         detailLines: userPlan.steps ?? [],
         debugHint: userPlan.debugHint,
     } : null);
+
+    const goalReview = currentPlanResponse?.goalReview;
+    const goalReviewCard = goalReview && <section aria-label="方案目标检查" className="rounded-lg border border-slate-200 bg-white p-4">
+        <h3 className="text-sm font-semibold text-slate-800">方案拟完成的事项</h3>
+        <p className="mt-2 text-xs text-slate-600">{goalReview.covered
+            ? '请确认这些事项符合你的要求；执行后的实际结果仍需另行核验。'
+            : '当前方案尚未覆盖完整要求，暂不能执行。'}</p>
+        <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-700">
+            {goalReview.requirements.map((item, index) => <li key={index}>{item.requirement}</li>)}
+        </ul>
+        {goalReview.missing_requirements.length > 0 && <div className="mt-3 text-sm text-amber-900">
+            <p className="font-medium">尚待补齐</p>
+            <ul className="mt-1 list-disc pl-5">{goalReview.missing_requirements.map((item, index) => <li key={index}>{item}</li>)}</ul>
+        </div>}
+        {goalReview.unrequested_steps.length > 0 && <p className="mt-3 text-sm text-red-700">方案包含未请求的操作，已停止确认。</p>}
+    </section>;
 
     const getStatusBgColor = (status?: string) => {
         switch (status) {
@@ -623,7 +724,7 @@ const PlannerExecutorPanel: React.FC = () => {
         if (directResult) {
             return (
                 <div className="flex flex-1 flex-col gap-4 overflow-y-auto">
-                    <MCPSelector />
+                    {mcpPreferences}
                     {summaryCard && (
                         <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4">
                             <div className="mb-2 text-sm font-semibold text-emerald-900">{summaryCard.headline}</div>
@@ -698,6 +799,8 @@ const PlannerExecutorPanel: React.FC = () => {
             );
         }
 
+        if (goalReviewCard) return <div className="flex flex-1 flex-col gap-4 overflow-y-auto">{mcpPreferences}{goalReviewCard}</div>;
+
         return (
             <div className="flex flex-1 flex-col items-center justify-center text-center p-6 text-slate-600">
                 <p className="text-sm">{isChinese ? '在左侧对话中发起任务，这里会显示任务摘要和可展开的调试详情。' : 'Start a task in the conversation on the left; task summaries and expandable debug details will appear here.'}</p>
@@ -708,7 +811,7 @@ const PlannerExecutorPanel: React.FC = () => {
     return (
         <div className="flex flex-1 flex-col gap-6 overflow-y-auto">
             {/* MCP Selector */}
-            <MCPSelector />
+            {mcpPreferences}
 
             {summaryCard && (
                 <div className="rounded-lg border border-blue-200 bg-blue-50 p-4">
@@ -735,6 +838,19 @@ const PlannerExecutorPanel: React.FC = () => {
                 </div>
             )}
 
+            {goalReviewCard}
+            {goalOutcome && <section aria-label="逐项目标结果" className="rounded-lg border border-slate-200 bg-white p-4">
+                <h3 className="text-sm font-semibold text-slate-800">逐项结果</h3>
+                {goalOutcome.status === 'unreviewed' && <p className="mt-2 text-sm text-amber-900">尚无经复核的目标清单，暂不能确认任务完成。</p>}
+                {goalOutcome.status === 'pending' && goalOutcome.requirements.length === 0 && <p className="mt-2 text-sm text-amber-900">目标清单尚未完整通过复核，请先查看缺项。</p>}
+                <ul className="mt-3 space-y-2 text-sm">
+                    {goalOutcome.requirements.map((item, index) => <li key={index} className="flex justify-between gap-3">
+                        <span className="text-slate-700">{item.requirement}</span>
+                        <span className="shrink-0 text-slate-600">{item.status === 'verified' ? '状态已核验' : item.status === 'query_completed' ? '查询已完成' : '待核验'}</span>
+                    </li>)}
+                </ul>
+            </section>}
+
             {/* Execution Summary */}
             {executionId && (
                 <div className="p-4 bg-blue-50 border border-blue-200 rounded-lg">
@@ -746,8 +862,22 @@ const PlannerExecutorPanel: React.FC = () => {
                         <span className="font-medium text-slate-700">{isChinese ? '状态:' : 'Status:'}</span>
                         <span className="text-slate-600 ml-2 capitalize">{executionStatus}</span>
                     </div>
+                    {runBudget && <div className="mt-1 text-xs text-slate-600">
+                        {isChinese ? '执行尝试' : 'Execution attempts'}: {runBudget.attempts}/{runBudget.maximum}
+                    </div>}
+                    {stepTimeLimit !== null && <div className="mt-1 text-xs text-slate-600">
+                        {isChinese ? '每轮步骤时限' : 'Step time limit per attempt'}: {stepTimeLimit} {isChinese ? '秒' : 'seconds'}
+                    </div>}
+                    {repairTimeLimit !== null && <div className="mt-1 text-xs text-slate-600">
+                        {isChinese ? '自动改计划时限' : 'Automatic replanning time limit'}: {repairTimeLimit} {isChinese ? '秒' : 'seconds'}
+                    </div>}
                 </div>
             )}
+
+            {canReconcile && <button onClick={handleReconcile} disabled={isExecuting}
+                className="rounded-lg border border-blue-300 px-4 py-2 text-sm text-blue-800 disabled:opacity-50">
+                {isChinese ? '核对实际结果并继续' : 'Reconcile actual results and continue'}
+            </button>}
 
             {/* Execution-level Error Message */}
             {executionError && (
@@ -759,9 +889,10 @@ const PlannerExecutorPanel: React.FC = () => {
                 </div>
             )}
 
-            {repairHint?.recoverable && (
+            {repairBudget && <div className="text-xs text-slate-500">方案调整: {repairBudget.attempts}/{repairBudget.maximum}</div>}
+            {repairHint?.recoverable && (!repairBudget || repairBudget.attempts < repairBudget.maximum) && (
                 <div className="rounded-lg border border-amber-300 bg-amber-50 p-4">
-                    <div className="text-sm font-semibold text-amber-900">继续教系统修复这次任务</div>
+                    <div className="text-sm font-semibold text-amber-900">补充资料，继续完成任务</div>
                     <div className="mt-2 text-sm text-slate-700">{repairHint.summary}</div>
                     {repairHint.suggestedAction && (
                         <div className="mt-2 text-xs text-slate-600">
@@ -776,7 +907,7 @@ const PlannerExecutorPanel: React.FC = () => {
                     <textarea
                         value={repairGuidance}
                         onChange={(e) => setRepairGuidance(e.target.value)}
-                        placeholder="例如：先从成员列表中按 username=admin 匹配，再取 member_id。"
+                        placeholder="例如：使用研发部的王明，分配研发工程师角色。"
                         className="mt-3 min-h-24 w-full rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm text-slate-700 outline-none focus:border-amber-400"
                         disabled={isRepairing}
                     />
@@ -933,11 +1064,19 @@ const PlannerExecutorPanel: React.FC = () => {
                 )}
             </div>
 
+            {recoveryMessage && <div className="text-sm text-slate-700">{recoveryMessage}</div>}
+            {cancelRequested && <div className="text-sm text-amber-800">{executionStatus === 'cancelled' || currentPlanResponse?.taskState === 'cancelled'
+                ? '后续操作已停止；已完成结果保留。'
+                : '取消请求已保存；已发出的操作需要完成或核对，已完成结果保留。'}</div>}
             {/* Execute Button */}
             <div className="flex gap-2 mt-auto">
+                {isExecuting && <button onClick={handleCancel} disabled={isCancelling || cancelRequested}
+                    className="rounded-lg border border-amber-400 px-4 py-3 text-sm text-amber-900 disabled:opacity-50">
+                    {cancelRequested ? '取消已登记' : isCancelling ? '正在登记取消…' : '取消后续操作'}
+                </button>}
                 <button
                     onClick={handleExecuteAll}
-                    disabled={isExecuting || executionSteps.length === 0}
+                    disabled={isExecuting || isRepairing || isRestoringTask || !!taskReadError || currentPlanResponse?.goalReview?.covered === false || currentPlanResponse?.autoContinue || executionSteps.length === 0 || !currentPlanResponse?.taskId || currentPlanResponse.taskState !== 'awaiting_confirmation'}
                     className="flex-1 py-3 bg-gradient-to-r from-green-500 to-emerald-400 hover:from-green-600 hover:to-emerald-500 text-white text-sm rounded-lg font-medium disabled:opacity-50 disabled:cursor-not-allowed transition"
                 >
                     {isExecuting ? 'Executing...' : 'Execute All'}

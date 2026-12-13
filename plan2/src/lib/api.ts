@@ -204,8 +204,8 @@ async function refreshAccessToken(): Promise<string | null> {
             localStorage.setItem('token', newAccessToken);
             localStorage.setItem('refreshToken', newRefreshToken);
             return newAccessToken;
-        } catch (error) {
-            console.warn('Token refresh failed:', error);
+        } catch {
+            console.warn('Token refresh failed');
             clearAuthStorage();
             return null;
         } finally {
@@ -249,16 +249,16 @@ api.interceptors.response.use(
     async (error) => {
         // Get error message from various possible locations
         const errorResponse = error.response?.data;
-        const errorMessage = (
+        const detail = (
             errorResponse?.detail ||
             errorResponse?.error_message ||
             errorResponse?.message ||
             error.message || ''
-        ).toLowerCase();
+        );
+        const errorMessage = typeof detail === 'string' ? detail.toLowerCase() : '';
 
         console.debug('API Error:', {
-            status: error.response?.status,
-            message: errorMessage
+            status: error.response?.status
         });
 
         const originalRequest = error.config as RetriableRequestConfig | undefined;

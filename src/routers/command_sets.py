@@ -6,12 +6,19 @@ import asyncio
 from src.models.command_set import CommandSet
 from src.models.command import Command
 from src.core.deps import get_tenant_id
+
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from bson import ObjectId
 from src.utils.request_auth import extract_bearer_token, extract_user_id
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+async def get_command_tenant(tenant_id: int = Depends(get_tenant_id)):
+    if tenant_id == 0:
+        raise HTTPException(403, "Use the root system command library endpoints")
+    return tenant_id
+
 
 def get_db(request: Request) -> AsyncIOMotorDatabase:
     return request.app.mongodb
@@ -63,11 +70,14 @@ def _extract_response_schema_from_openapi(operation: dict, method: str, spec: di
     if not success_response:
         return None
 
+    if '$ref' in success_response and spec:
+        success_response = _resolve_schema_ref(success_response['$ref'], spec)
+
     # Handle status-only responses (204 No Content, or 200 with no content)
     if 'content' not in success_response:
         return {
             "type": "status_code",
-            "success_codes": [200, 204],
+            "success_codes": [int(code) for code in responses if str(code).isdigit() and 200 <= int(code) < 300],
             "description": "Status-only response, no content"
         }
 
@@ -102,6 +112,7 @@ def _resolve_schema_ref(ref: str, spec: dict) -> dict:
     current = spec
 
     for part in parts:
+        part = part.replace('~1', '/').replace('~0', '~')
         if isinstance(current, dict) and part in current:
             current = current[part]
         else:
@@ -114,7 +125,8 @@ def _flatten_schema_properties(
     schema: dict,
     spec: dict = None,
     path_prefix: str = "",
-    required_fields: List[str] = None
+    required_fields: List[str] = None,
+    parent_required: bool = True,
 ) -> List[dict]:
     """
     Flatten JSON schema properties into parameter definitions.
@@ -140,7 +152,7 @@ def _flatten_schema_properties(
             "name": field_name,
             "in": "body",
             "description": schema.get("description", ""),
-            "required": bool(path_prefix and field_name in required_fields),
+            "required": parent_required and (not path_prefix or field_name in required_fields),
             "schema": schema
         }]
 
@@ -151,6 +163,8 @@ def _flatten_schema_properties(
         if isinstance(prop_schema, dict) and "$ref" in prop_schema and spec:
             resolved_prop_schema = _resolve_schema_ref(prop_schema["$ref"], spec)
 
+        if resolved_prop_schema.get("readOnly") is True:
+            continue
         prop_type = resolved_prop_schema.get("type")
         if prop_type == "object" and resolved_prop_schema.get("properties"):
             result.extend(
@@ -158,7 +172,8 @@ def _flatten_schema_properties(
                     resolved_prop_schema,
                     spec=spec,
                     path_prefix=full_name,
-                    required_fields=resolved_prop_schema.get("required", [])
+                    required_fields=resolved_prop_schema.get("required", []),
+                    parent_required=parent_required and prop_name in required_fields,
                 )
             )
         else:
@@ -166,7 +181,7 @@ def _flatten_schema_properties(
                 "name": full_name,
                 "in": "body",
                 "description": resolved_prop_schema.get("description", ""),
-                "required": prop_name in required_fields,
+                "required": parent_required and prop_name in required_fields,
                 "schema": resolved_prop_schema
             })
 
@@ -197,7 +212,7 @@ def _extract_request_body_parameters(operation: dict, spec: dict = None) -> List
     if not isinstance(schema, dict):
         return []
 
-    return _flatten_schema_properties(schema, spec=spec)
+    return _flatten_schema_properties(schema, spec=spec, parent_required=bool(request_body.get("required", False)))
 
 def _analyze_schema_structure(schema: dict) -> dict:
     """
@@ -262,7 +277,7 @@ def _analyze_schema_structure(schema: dict) -> dict:
 @router.post("/", response_model=CommandSet)
 async def create_command_set(
     command_set: CommandSet,
-    tenant_id: int = Depends(get_tenant_id),
+    tenant_id: int = Depends(get_command_tenant),
     db: AsyncIOMotorDatabase = Depends(get_db)
 ):
     # Enforce tenant_id from X-Tenant-ID header
@@ -283,7 +298,7 @@ async def create_command_set(
 @router.get("/", response_model=List[CommandSet])
 async def list_command_sets(
     request: Request,
-    tenant_id: int = Depends(get_tenant_id),
+    tenant_id: int = Depends(get_command_tenant),
     db: AsyncIOMotorDatabase = Depends(get_db)
 ):
     cursor = db["command_sets"].find({"tenant_id": tenant_id})
@@ -326,7 +341,7 @@ async def list_command_sets(
 async def delete_command_set(
     set_id: str,
     request: Request,
-    tenant_id: int = Depends(get_tenant_id),
+    tenant_id: int = Depends(get_command_tenant),
     db: AsyncIOMotorDatabase = Depends(get_db)
 ):
     parent_set = await db["command_sets"].find_one({"_id": ObjectId(set_id), "tenant_id": tenant_id})
@@ -362,7 +377,7 @@ async def create_command(
     set_id: str,
     command: Command,
     request: Request,
-    tenant_id: int = Depends(get_tenant_id),
+    tenant_id: int = Depends(get_command_tenant),
     db: AsyncIOMotorDatabase = Depends(get_db)
 ):
     # Verify parent set existence and ownership
@@ -396,7 +411,7 @@ async def create_command(
 @router.get("/{set_id}/commands", response_model=List[Command])
 async def list_commands(
     set_id: str,
-    tenant_id: int = Depends(get_tenant_id),
+    tenant_id: int = Depends(get_command_tenant),
     db: AsyncIOMotorDatabase = Depends(get_db)
 ):
     # Verify parent set
@@ -417,7 +432,7 @@ async def smart_import_commands(
     set_id: str,
     request: Request,
     document: str = Body(..., embed=True),
-    tenant_id: int = Depends(get_tenant_id),
+    tenant_id: int = Depends(get_command_tenant),
     db: AsyncIOMotorDatabase = Depends(get_db)
 ):
     """

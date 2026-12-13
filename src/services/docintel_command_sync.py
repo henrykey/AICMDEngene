@@ -91,6 +91,23 @@ class DocIntelCommandSyncService:
             auth_token=auth_token,
         )
 
+    async def system_publication_status(self, user_id=None, auth_token=None):
+        return await self.client.system_publication_status(user_id=self._resolve_user_id(user_id, auth_token), auth_token=auth_token)
+
+    async def set_system_library_enabled(self, enabled, user_id=None, auth_token=None):
+        return await self.client.set_system_library_enabled(enabled, user_id=self._resolve_user_id(user_id, auth_token), auth_token=auth_token)
+
+    async def begin_system_publication(self, publication_id, revision, source_hash, command_count,
+                                       user_id=None, auth_token=None):
+        return await self.client.begin_system_publication(
+            publication_id, revision, source_hash, command_count,
+            user_id=self._resolve_user_id(user_id, auth_token), auth_token=auth_token)
+
+    async def finish_system_publication(self, publication_id, success, user_id=None, auth_token=None):
+        return await self.client.finish_system_publication(
+            publication_id, success,
+            user_id=self._resolve_user_id(user_id, auth_token), auth_token=auth_token)
+
     async def sync_mcp_tools(
         self,
         mcp_registry: Any,
@@ -164,7 +181,7 @@ class DocIntelCommandSyncService:
         )
 
     async def rebuild_from_mongo(self) -> int:
-        command_docs = [doc async for doc in self.db["commands"].find({})]
+        command_docs = [doc async for doc in self.db["commands"].find({"tenant_id": {"$gt": 0}})]
         if not command_docs:
             return 0
 
@@ -181,12 +198,12 @@ class DocIntelCommandSyncService:
             async for command_set in self.db["command_sets"].find({"_id": {"$in": object_ids}}):
                 source_names[str(command_set["_id"])] = command_set.get("name", "manual")
 
-        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        grouped: Dict[tuple, List[Dict[str, Any]]] = {}
         for command_doc in command_docs:
             source_name = source_names.get(str(command_doc.get("command_set_id")), "manual")
-            grouped.setdefault(source_name, []).append(command_doc)
+            grouped.setdefault((command_doc['tenant_id'], source_name), []).append(command_doc)
 
         synced = 0
-        for source_name, docs in grouped.items():
+        for (_, source_name), docs in grouped.items():
             synced += await self.sync_commands(docs, source_name)
         return synced

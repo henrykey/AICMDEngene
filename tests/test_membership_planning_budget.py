@@ -1,8 +1,15 @@
-"""Configured assistant model budgets; no provider or business calls."""
+"""Configured model budgets and durable task deadlines; no provider/business calls."""
+import asyncio
+from datetime import datetime
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 from fastapi import HTTPException
+from src.models.models import TaskRequest, TaskPlanResponse
 from src.services.membership_llm_client import MembershipLLMClient
+from src.services.task_lifecycle import TaskLifecycle
+from tests.test_task_lifecycle import Tasks
 
 
 @pytest.mark.asyncio
@@ -50,3 +57,111 @@ async def test_unavailable_or_invalid_budget_never_dispatches_model(monkeypatch,
     assert [r.method for r in requests] == ['GET']
     assert error.value.status_code == (403 if status == 403 else 503)
     assert 'private' not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_planning_deadline_and_lease_use_resolved_budget_without_executing(monkeypatch):
+    tasks = Tasks()
+    resolver = AsyncMock(return_value=1230)
+    service = TaskLifecycle({'assistant_tasks': tasks}, planning_timeout_resolver=resolver)
+    actor = {'tenant_id': 1, 'member_id': '19', 'token': 'private-token'}
+    observed = {}
+    real_wait = asyncio.wait_for
+    async def wait(awaitable, timeout):
+        observed['deadline'] = timeout
+        return await real_wait(awaitable, timeout)
+    monkeypatch.setattr('src.services.task_lifecycle.asyncio.wait_for', wait)
+    async def plan(request):
+        row = next(iter(tasks.rows.values()))
+        observed['lease'] = (row['planning_lease_until'] - datetime.utcnow()).total_seconds()
+        return TaskPlanResponse(type='clarification_needed', confidence=1, question='请输入邮箱')
+    result = await service.plan(TaskRequest(goal='建立成员'), actor, plan)
+    assert result.task_state == 'waiting_user' and not result.execution_id
+    assert observed['deadline'] == 1230 and observed['lease'] >= 1259
+    resolver.assert_awaited_once_with(1, '19', 'private-token')
+    row = next(iter(tasks.rows.values()))
+    assert row['planning_timeout_seconds'] == 1230
+    assert 'private-token' not in str(row)
+
+
+@pytest.mark.asyncio
+async def test_planning_deadline_stops_and_preserves_task_without_execution():
+    tasks = Tasks()
+    service = TaskLifecycle({'assistant_tasks': tasks}, planning_timeout_resolver=AsyncMock(return_value=.01))
+    async def plan(request):
+        await asyncio.sleep(1)
+        raise AssertionError('deadline failed')
+    result = await service.plan(TaskRequest(goal='建立成员'),
+        {'tenant_id': 1, 'member_id': '19', 'token': 'private-token'}, plan)
+    assert result.task_state == 'failed' and result.type == 'planning_failed' and not result.execution_id
+
+
+@pytest.mark.asyncio
+async def test_config_lookup_failure_is_saved_as_failed_task_without_planning():
+    tasks = Tasks()
+    resolver = AsyncMock(side_effect=HTTPException(503, 'Membership Chat configuration unavailable'))
+    service = TaskLifecycle({'assistant_tasks': tasks}, planning_timeout_resolver=resolver)
+    planner = AsyncMock()
+    with pytest.raises(HTTPException) as error:
+        await service.plan(TaskRequest(goal='建立成员'),
+            {'tenant_id': 1, 'member_id': '19', 'token': 'private-token'}, planner)
+    assert error.value.status_code == 503
+    planner.assert_not_awaited()
+    row = next(iter(tasks.rows.values()))
+    assert row['status'] == 'failed' and row['response']['type'] == 'planning_failed'
+    assert not row.get('execution_id') and 'private-token' not in str(row)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_budget_lookup_cannot_restart_planning():
+    tasks = Tasks()
+    actor = {'tenant_id': 1, 'member_id': '19', 'token': 'private-token'}
+    async def resolve(*args):
+        row = next(iter(tasks.rows.values()))
+        await service.cancel(row['_id'], row['revision'], actor)
+        return 1230
+    service = TaskLifecycle({'assistant_tasks': tasks}, planning_timeout_resolver=resolve)
+    planner = AsyncMock()
+    with pytest.raises(HTTPException) as error:
+        await service.plan(TaskRequest(goal='建立成员'), actor, planner)
+    assert error.value.status_code == 409
+    planner.assert_not_awaited()
+    row = next(iter(tasks.rows.values()))
+    assert row['status'] == 'cancelled' and not row.get('execution_id')
+
+
+@pytest.mark.asyncio
+async def test_whole_planning_budget_covers_both_bounded_review_rounds(monkeypatch):
+    from src.services.planning_engine import PlanningEngine,llm_client
+    resolver=AsyncMock(return_value=1230)
+    monkeypatch.setattr(llm_client,'timeout_seconds',resolver)
+    engine=PlanningEngine(None)
+    assert await engine.planning_timeout_resolver(1,'19','private-token') == 2460
+    resolver.assert_awaited_once_with(1,'19','private-token')
+
+
+@pytest.mark.asyncio
+async def test_http_task_lifecycle_uses_whole_plan_budget_not_one_call(monkeypatch):
+    from types import SimpleNamespace
+    from src.routers.tasks import get_task_lifecycle
+    from src.services.planning_engine import llm_client
+    monkeypatch.setattr(llm_client,'timeout_seconds',AsyncMock(return_value=1230))
+    request=SimpleNamespace(app=SimpleNamespace(mongodb={'assistant_tasks':Tasks()}))
+    lifecycle=get_task_lifecycle(request)
+    assert await lifecycle.planning_timeout_resolver(1,'19','private-token') == 2460
+
+
+@pytest.mark.asyncio
+async def test_correction_can_finish_after_one_call_budget_without_execution(monkeypatch):
+    from src.services.planning_engine import PlanningEngine,llm_client
+    monkeypatch.setattr(llm_client,'timeout_seconds',AsyncMock(return_value=.05))
+    tasks=Tasks();engine=PlanningEngine(None)
+    service=TaskLifecycle({'assistant_tasks':tasks},planning_timeout_resolver=engine.planning_timeout_resolver)
+    async def plan(request):
+        await asyncio.sleep(.075)
+        return TaskPlanResponse(type='clarification_needed',confidence=1,question='Required business information')
+    result=await service.plan(TaskRequest(goal='Complete full business goal with one correction'),
+        {'tenant_id':1,'member_id':'19','token':'private-token'},plan)
+    assert result.task_state=='waiting_user' and not result.execution_id
+    row=next(iter(tasks.rows.values()))
+    assert row['planning_timeout_seconds']==.1 and 'private-token' not in str(row)

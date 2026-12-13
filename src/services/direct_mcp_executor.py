@@ -3,16 +3,17 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.models.models import DirectResult, RetrievalDiagnostics, TaskPlanResponse, UserPlanSummary
+from src.models.models import RetrievalDiagnostics, TaskPlanResponse, UserPlanSummary
 from src.mcp.registry import MCPRegistry
 from src.services.command_retriever import CommandRetriever
-from src.services.llm_client import llm_client
+from src.services.execution_replanning import read_only_command
+from src.services.membership_llm_client import membership_llm_client as llm_client
 
 logger = logging.getLogger(__name__)
 
 
 class DirectMCPExecutor:
-    """Attempt a single-tool MCP execution directly from the task entrypoint."""
+    """Prepare a single read-only MCP step for the durable task execution lifecycle."""
 
     def __init__(self, command_retriever: CommandRetriever, mcp_registry: MCPRegistry):
         self.command_retriever = command_retriever
@@ -26,16 +27,6 @@ class DirectMCPExecutor:
             return None, None
         return parts[1], parts[2]
 
-    def _build_user_summary(self, content: str) -> tuple[str, UserPlanSummary]:
-        message = content.strip() or "我已经直接完成这项请求。"
-        return message, UserPlanSummary(
-            headline="已直接完成请求",
-            summary=message,
-            steps=[],
-            nextAction=None,
-            debugHint="如需查看调用的工具、参数和原始数据，可展开调试详情。",
-        )
-
     def _get_tool_schema(self, server_name: str, tool_name: str) -> Optional[Dict[str, Any]]:
         tool_info = self.mcp_registry.get_tool_info(server_name, tool_name)
         if not tool_info:
@@ -47,6 +38,8 @@ class DirectMCPExecutor:
         command: Dict[str, Any],
         tool_schema: Dict[str, Any],
     ) -> bool:
+        if not read_only_command(str(command.get('command', '')), self.mcp_registry):
+            return False
         risk_level = str(command.get("riskLevel", "normal")).lower()
         if risk_level in {"high", "critical"}:
             return False
@@ -178,7 +171,12 @@ class DirectMCPExecutor:
                 "role": "system",
                 "content": (
                     "You extract parameters for one MCP tool. "
-                    "Return only valid JSON with keys confidence, params, question. "
+                    "Return only valid JSON with keys confidence, covers_goal, params, question. "
+                    "covers_goal must be a JSON boolean: true only if this one read-only tool can satisfy the entire user goal. "
+                    "Tool relevance and parameter completeness do not establish goal coverage. "
+                    "Use false for a partial match, a request requiring multiple operations, any creation/change/assignment intent, "
+                    "or when you cannot determine full coverage; the persistent planner will handle those requests. "
+                    "Evaluate what the tool actually proves, including its documented limitations. "
                     "Use null question if enough information is present. "
                     "Do not invent values when the goal does not imply them."
                 )
@@ -188,6 +186,7 @@ class DirectMCPExecutor:
                 "content": (
                     f"User goal: {goal}\n"
                     f"Tool: MCP.{server_name}.{tool_name}\n"
+                    f"Current authoritative tool contract: {(self.mcp_registry.get_tool_info(server_name, tool_name) or {}).get('description', '')}\n"
                     f"Summary: {command.get('summary', '')}\n"
                     f"Description: {command.get('description', '')}\n"
                     f"Required params: {json.dumps(required, ensure_ascii=False)}\n"
@@ -195,6 +194,7 @@ class DirectMCPExecutor:
                     "Return JSON:\n"
                     "{\n"
                     '  "confidence": 0.0,\n'
+                    '  "covers_goal": false,\n'
                     '  "params": {},\n'
                     '  "question": null\n'
                     "}"
@@ -212,6 +212,19 @@ class DirectMCPExecutor:
         return parsed
 
     async def try_execute(
+        self,
+        goal: str,
+        tenant_id: int,
+        auth_token: Optional[str],
+        user_id: Optional[str] = None,
+        candidate_limit: Optional[int] = None,
+        preferred_mcp_servers: Optional[List[str]] = None,
+        requested_mode: str = "mcp",
+    ) -> Optional[TaskPlanResponse]:
+        with llm_client.request_scope(tenant_id, user_id, auth_token):
+            return await self._scoped_try_execute(goal, tenant_id, auth_token, user_id, candidate_limit, preferred_mcp_servers, requested_mode)
+
+    async def _scoped_try_execute(
         self,
         goal: str,
         tenant_id: int,
@@ -254,28 +267,31 @@ class DirectMCPExecutor:
 
         try:
             extracted = await self._extract_params(goal, server_name, tool_name, top_candidate)
-        except Exception as e:
-            logger.warning("Direct MCP param extraction failed for %s: %s", command_name, e)
+        except Exception:
+            logger.warning("Direct MCP param extraction failed for %s", command_name)
             return None
 
-        confidence = float(extracted.get("confidence", 0.0) or 0.0)
-        raw_params = extracted.get("params", {}) if isinstance(extracted.get("params"), dict) else {}
+        if not isinstance(extracted, dict) or extracted.get("covers_goal") is not True:
+            return None
+        confidence = extracted.get("confidence")
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0.75 <= confidence <= 1.0:
+            return None
+        if not isinstance(extracted.get("params"), dict):
+            return None
+        raw_params = extracted["params"]
         params = self._sanitize_params(raw_params, tool_schema)
         params = self._apply_membership_param_fallback(goal, server_name, tool_name, params)
         question = extracted.get("question")
 
-        if auth_token and "auth_token" not in params:
-            params["auth_token"] = auth_token
-        if "tenant_id" not in params:
-            params["tenant_id"] = tenant_id
+        params["auth_token"] = auth_token
+        params["tenant_id"] = tenant_id
 
         missing_required = self._missing_required_params(params, tool_schema)
 
-        if question and not self._missing_required_params(params, tool_schema):
-            question = None
-
         if question:
-            assistant_message = str(question)
+            if not isinstance(question, str) or not question.strip():
+                return None
+            assistant_message = question
             return TaskPlanResponse(
                 type="clarification_needed",
                 confidence=confidence,
@@ -293,49 +309,17 @@ class DirectMCPExecutor:
             )
 
         if missing_required:
-            question_text = f"Missing required parameters for direct MCP execution: {', '.join(missing_required)}"
-            return TaskPlanResponse(
-                type="clarification_needed",
-                confidence=confidence,
-                question=question_text,
-                resolved_mode="mcp",
-                retrieval_diagnostics=RetrievalDiagnostics(**diagnostics_data),
-                assistant_message=question_text,
-                user_plan=UserPlanSummary(
-                    headline="还缺少执行参数",
-                    summary=question_text,
-                    steps=[],
-                    nextAction="补充参数后，我会继续直接执行。",
-                    debugHint="调试详情中会显示缺失的必填参数。",
-                ),
-            )
-
-        if confidence < 0.75:
             return None
-
-        result = await self.mcp_registry.execute_command(
-            mcp_name=server_name,
-            tool_name=tool_name,
-            **params
-        )
-        if result.is_error:
-            logger.warning("Direct MCP execution failed for %s: %s", command_name, result.content)
-            return None
-
-        assistant_message, user_plan = self._build_user_summary(result.content)
 
         return TaskPlanResponse(
-            type="direct_result",
+            type="read_plan",
             confidence=confidence,
             resolved_mode="mcp",
             retrieval_diagnostics=RetrievalDiagnostics(**diagnostics_data),
-            assistant_message=assistant_message,
-            user_plan=user_plan,
-            direct_result=DirectResult(
-                serverName=server_name,
-                toolName=tool_name,
-                params=params,
-                content=result.content,
-                data=result.data or {},
-            )
+            plan=[{"step": 1, "command": command_name, "description": "执行只读查询",
+                   "params": {key: value for key, value in params.items() if key not in {"auth_token", "tenant_id"}}}],
+            goalReview={"covered": True, "requirements": [
+                {"requirement": goal, "verification_kind": "query", "steps": [1]}]},
+            assistantMessage="正在执行只读查询，稍后可查看结果。",
+            userPlan=UserPlanSummary(headline="正在查询", summary="已保存只读查询方案。", steps=[]),
         )

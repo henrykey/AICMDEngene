@@ -70,18 +70,18 @@ class MCPJWTAuth:
 
                 if response.status_code == 200:
                     payload = response.json()
-                    logger.info(f"Token validated by membership service for: {payload.get('sub')}")
+                    logger.info("Membership authentication validated")
                     return payload
                 else:
                     error_detail = response.json().get("error_message", "Validation failed")
-                    logger.error(f"Token validation failed: {error_detail}")
+                    logger.error("Membership authentication rejected status=%s", response.status_code)
                     raise HTTPException(
                         status_code=response.status_code,
                         detail=error_detail
                     )
 
         except httpx.RequestError as e:
-            logger.error(f"Failed to connect to membership service: {e}")
+            logger.error("Membership authentication transport failed error_type=%s", type(e).__name__)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Authentication service unavailable"

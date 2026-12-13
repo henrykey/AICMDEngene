@@ -7,6 +7,9 @@ from bson import ObjectId
 
 class ExecutionStatus(str, Enum):
     """执行状态枚举"""
+    CANCELLED = "cancelled"
+    NEEDS_REVIEW = "needs_review"
+    QUEUED = "queued"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
@@ -17,6 +20,7 @@ class ExecutionStatus(str, Enum):
 
 class StepStatus(str, Enum):
     """步骤状态枚举"""
+    UNKNOWN = "unknown"
     PENDING = "pending"
     RUNNING = "running"
     SUCCESS = "success"
@@ -29,17 +33,29 @@ class ExecutionRecord(BaseModel):
     """执行记录"""
     id: Optional[str] = Field(None, alias="_id")
     tenant_id: int
+    task_id: Optional[str] = None
+    task_revision: Optional[int] = None
+    run_id: Optional[str] = None
+    run_generation: int = 0
+    lease_until: Optional[datetime] = None
+    attempts: int = 0
     plan_id: str  # 关联到原始计划
     status: ExecutionStatus = Field(default=ExecutionStatus.RUNNING)
     total_steps: int
     completed_steps: int = 0
     failed_steps: int = 0
+    unknown_steps: int = 0
     global_timeout: int  # 秒
     started_at: datetime = Field(default_factory=datetime.utcnow)
     completed_at: Optional[datetime] = None
     created_by: str  # user_id
     error_message: Optional[str] = None
+    source_execution_id: Optional[str] = None
+    preserved_steps: int = 0
+    repair_sealed: bool = False
+    cancel_requested: bool = False
     original_goal: Optional[str] = None
+    verification: Dict[str, Any] = Field(default_factory=dict)
     original_plan: List[Dict[str, Any]] = Field(default_factory=list)
 
     @model_validator(mode='before')
@@ -62,6 +78,12 @@ class StepExecution(BaseModel):
     id: Optional[str] = Field(None, alias="_id")
     execution_id: str  # 关联到 ExecutionRecord
     step_number: int
+    run_id: Optional[str] = None
+    retryable: bool = False
+    failure: Dict[str, Any] = Field(default_factory=dict)
+    dispatched: Optional[bool] = None
+    effect: Optional[Dict[str, Any]] = None
+    reconciliation: Dict[str, Any] = Field(default_factory=dict)
     command: str  # 如 "POST /users"
     description: str
     status: StepStatus = Field(default=StepStatus.PENDING)
@@ -72,6 +94,7 @@ class StepExecution(BaseModel):
     error_message: Optional[str] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    source_step_id: Optional[str] = None
     rollback_command: Optional[str] = None  # 撤销命令
     rollback_status: Optional[str] = None  # pending, success, failed, skipped
 
@@ -110,7 +133,19 @@ class ExecutionRequest(BaseModel):
         return self
 
 
+class TaskExecutionRequest(BaseModel):
+    task_id: str = Field(alias="taskId", pattern=r"^[0-9a-f]{32}$")
+    task_revision: int = Field(alias="taskRevision", ge=1)
+    global_timeout: int = Field(default=60, ge=1, le=600)
+    auth_token: Optional[str] = None
+
+    model_config = ConfigDict(populate_by_name=True, extra='forbid')
+
+
 class ExecutionResponse(BaseModel):
+    task_id: Optional[str] = None
+    current_task_revision: Optional[int] = None
+    task_state: Optional[str] = None
     """执行响应"""
     execution_id: str
     status: ExecutionStatus
@@ -150,6 +185,26 @@ class RepairHint(BaseModel):
 
 
 class ExecutionDetailResponse(BaseModel):
+    repair_timeout_seconds: Optional[float] = None
+    global_timeout: Optional[int] = None
+    successor_execution_id: Optional[str] = None
+    task_response: Optional[Dict[str, Any]] = None
+    recovery: Dict[str, Any] = Field(default_factory=dict)
+    can_continue_task: bool = False
+    cancel_requested: bool = False
+    current_task_revision: Optional[int] = None
+    task_state: Optional[str] = None
+    repair_attempts: int = 0
+    max_repairs: int = 2
+    verification: Dict[str, Any] = Field(default_factory=dict)
+    unknown_steps: int = 0
+    can_resume: bool = False
+    can_reconcile: bool = False
+    attempts: int = 0
+    max_attempts: int = 3
+    lease_until: Optional[datetime] = None
+    task_id: Optional[str] = None
+    task_revision: Optional[int] = None
     """执行详情响应"""
     execution_id: str
     status: ExecutionStatus
@@ -168,32 +223,6 @@ class ExecutionDetailResponse(BaseModel):
         populate_by_name=True,
         serialize_by_alias=True,
         use_enum_values=True
-    )
-
-
-class RepairExecutionRequest(BaseModel):
-    goal: str
-    guidance: Optional[str] = None
-    conversation_history: Optional[List[Dict[str, str]]] = Field(default=None, alias="conversationHistory")
-    auth_token: Optional[str] = None
-
-    model_config = ConfigDict(
-        populate_by_name=True,
-        serialize_by_alias=True
-    )
-
-
-class RepairExecutionResponse(BaseModel):
-    type: str = "repair_plan_ready"
-    confidence: float
-    repair_summary: str = Field(alias="repairSummary")
-    repair_plan_description: str = Field(alias="repairPlanDescription")
-    repaired_plan: List[Dict[str, Any]] = Field(alias="repairedPlan")
-    source_execution_id: str = Field(alias="sourceExecutionId")
-
-    model_config = ConfigDict(
-        populate_by_name=True,
-        serialize_by_alias=True
     )
 
 

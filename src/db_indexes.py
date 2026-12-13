@@ -1,5 +1,6 @@
 from motor.motor_asyncio import AsyncIOMotorClient
 from src.core.config import settings
+from src.services.task_lifecycle import TASK_LIST_INDEX
 
 async def create_indexes():
     """创建数据库索引以优化查询性能"""
@@ -7,6 +8,7 @@ async def create_indexes():
     db = client[settings.database_name]
 
     try:
+        await db['assistant_tasks'].create_index(TASK_LIST_INDEX, name='assistant_tasks_owner_updated')
         # 执行记录索引
         await db["executions"].create_index("tenant_id")
         await db["executions"].create_index("status")

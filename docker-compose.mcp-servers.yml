@@ -40,6 +40,8 @@ services:
       LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-3}
       LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.8}
       MEMBERSHIP_SERVICE_URL: http://host.docker.internal:8080
+      # Publish command libraries explicitly; do not reindex tenant data at startup.
+      DOCINTEL_SYNC_ENABLED: "false"
     volumes:
       - ./config:/app/config:ro
     networks:

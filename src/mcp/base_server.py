@@ -90,11 +90,21 @@ class BaseMCPServer(ABC):
         """
         if tool_name not in self.tools:
             error_msg = f"Tool '{tool_name}' not found in MCP '{self.name}'"
-            logger.error(error_msg)
+            logger.error("Unknown MCP tool requested")
             return ToolResult.error(error_msg, error_code="TOOL_NOT_FOUND")
 
         tool = self.tools[tool_name]
         try:
+            if tool.input_schema and tool.input_schema.get("additionalProperties") is False:
+                unknown = sorted(set(kwargs) - set(tool.input_schema.get("properties", {})))
+                missing = sorted(set(tool.input_schema.get("required", [])) - set(kwargs))
+                if unknown or missing:
+                    return ToolResult.error(
+                        "工具参数不完整或包含未声明字段，请核对命令定义。",
+                        error_code="INVALID_PARAMS",
+                        data={"failure": {"kind": "validation", "dispatched": False},
+                              "unknown_fields": unknown, "missing_fields": missing},
+                    )
             # Filter out non-tool parameters (headers, etc.)
             # Only pass parameters that are in the tool's input schema
             filtered_kwargs = {}
@@ -112,11 +122,11 @@ class BaseMCPServer(ABC):
             return result
         except TypeError as e:
             error_msg = f"Invalid parameters for tool '{tool_name}': {str(e)}"
-            logger.error(error_msg)
+            logger.error("MCP tool %s rejected parameters error_type=%s", tool_name, type(e).__name__)
             return ToolResult.error(error_msg, error_code="INVALID_PARAMS")
         except Exception as e:
             error_msg = f"Error executing tool '{tool_name}': {str(e)}"
-            logger.error(error_msg, exc_info=True)
+            logger.error("MCP tool %s failed error_type=%s", tool_name, type(e).__name__)
             return ToolResult.error(error_msg, error_code="EXECUTION_ERROR")
 
     def get_info(self) -> Dict[str, Any]:

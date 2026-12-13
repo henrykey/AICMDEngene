@@ -60,7 +60,7 @@ class HTTPClient:
         url = self._get_full_url(path)
 
         # 记录请求
-        logger.info(f"Executing {method} {url}")
+        logger.info("Executing HTTP %s", method)
 
         current_token = auth_token
 
@@ -89,7 +89,6 @@ class HTTPClient:
             # 处理 401 Unauthorized - 尝试刷新 token
             if response.status_code == 401:
                 logger.warning(f"Received 401 Unauthorized, attempting to refresh token")
-                logger.debug(f"Response body: {response.text}")
                 new_token = await self._refresh_token(current_token)
 
                 if new_token:
@@ -108,7 +107,7 @@ class HTTPClient:
             # 处理错误响应
             if response.status_code >= 400:
                 error_detail = self._extract_error_detail(response)
-                logger.error(f"HTTP {response.status_code}: {error_detail}")
+                logger.error("HTTP request rejected with status %s", response.status_code)
                 raise httpx.HTTPStatusError(
                     f"HTTP {response.status_code}: {error_detail}",
                     request=response.request,
@@ -117,19 +116,19 @@ class HTTPClient:
 
             # 解析响应 - 处理 204 No Content 响应
             if response.status_code == 204:
-                logger.info(f"Request successful (no content): {method} {url}")
+                logger.info("HTTP %s succeeded with no content", method)
                 return {}
 
             response_data = response.json()
-            logger.info(f"Request successful: {method} {url}")
+            logger.info("HTTP %s succeeded", method)
 
             return response_data
 
         except asyncio.TimeoutError:
-            logger.error(f"Request timeout after {timeout}s: {method} {url}")
+            logger.error("HTTP %s timed out after %s seconds", method, timeout)
             raise
-        except httpx.HTTPError as e:
-            logger.error(f"HTTP error: {e}")
+        except httpx.HTTPError:
+            logger.error("HTTP request failed")
             raise
 
     async def _send_request(
@@ -185,7 +184,7 @@ class HTTPClient:
 
         try:
             refresh_url = urljoin(self.membership_url, "/v2/auth/token/refresh")
-            logger.info(f"Refreshing token from {refresh_url}")
+            logger.info("Refreshing authentication token")
 
             response = await asyncio.wait_for(
                 self.client.post(
@@ -208,17 +207,16 @@ class HTTPClient:
                     return new_token
                 else:
                     logger.error("Token refresh response missing access_token")
-                    logger.debug(f"Response data: {data}")
                     return None
             else:
-                logger.error(f"Token refresh failed with status {response.status_code}: {response.text}")
+                logger.error("Token refresh failed with status %s", response.status_code)
                 return None
 
         except asyncio.TimeoutError:
             logger.error("Token refresh request timeout")
             return None
-        except Exception as e:
-            logger.error(f"Error refreshing token: {e}")
+        except Exception:
+            logger.error("Token refresh failed")
             return None
 
     def _is_token_expired(self, token: str) -> bool:
@@ -267,8 +265,8 @@ class HTTPClient:
 
             return is_expired
 
-        except Exception as e:
-            logger.warning(f"Error checking token expiration: {e}")
+        except Exception:
+            logger.warning("Token expiration could not be checked")
             return False
 
     def _parse_command(self, command: str) -> tuple:

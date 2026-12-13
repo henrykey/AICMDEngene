@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import TaskHistory from '../components/TaskHistory';
 import ChatPanel from '../components/ChatPanel';
 import PlannerExecutorPanel from '../components/PlannerExecutorPanel';
 import CommandSetSelector from '../components/CommandSetSelector';
 import CommandSets from './CommandSets';
+import SystemCommandLibrary from './SystemCommandLibrary';
+import { api } from '../lib/api';
 import Settings from './Settings';
 import MCPTools from './MCPTools';
 import WorkflowDesigner from './WorkflowDesigner';
@@ -19,6 +22,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'planner', label: 'Task Playground', icon: '🚀' },
   { id: 'designer', label: 'Designer', icon: '🎨' },
   { id: 'mcp-tools', label: 'MCP Tools', icon: '🔧' },
+  { id: 'system-commands', label: '系统命令库', icon: '🔐' },
   { id: 'commands', label: 'Command Sets', icon: '📂' },
   { id: 'settings', label: 'Settings', icon: '⚙️' },
   { id: 'analytics', label: 'Analytics', icon: '📊' },
@@ -28,6 +32,12 @@ const NAV_ITEMS: NavItem[] = [
 const Dashboard = () => {
   const navigate = useNavigate();
   const { planningMode, setPlanningMode } = useTask();
+  const [canManageSystemCommands, setCanManageSystemCommands] = useState(false);
+  useEffect(() => {
+    let active = true;
+    api.get('/command-sets/system/library').then(() => { if (active) setCanManageSystemCommands(true); }).catch(() => { if (active) setCanManageSystemCommands(false); });
+    return () => { active = false; };
+  }, []);
   const [activeNav, setActiveNav] = useState<string>('planner');
   const [chatPanelWidth, setChatPanelWidth] = useState(50); // percent
   const [isDraggingDivider, setIsDraggingDivider] = useState(false);
@@ -88,7 +98,7 @@ const Dashboard = () => {
           </div>
         </div>
         <div className="flex-1 p-0 pt-5 flex flex-col gap-1">
-          {NAV_ITEMS.map((item) => (
+          {NAV_ITEMS.filter(item => item.id !== 'system-commands' || canManageSystemCommands).map((item) => (
             <div
               key={item.id}
               onClick={() => setActiveNav(item.id)}
@@ -139,6 +149,7 @@ const Dashboard = () => {
                   {activeNav === 'designer' && 'Design BPMN processes and forms with AI assistance'}
                   {activeNav === 'mcp-tools' && 'Browse and explore MCP tools from available servers'}
                   {activeNav === 'commands' && 'Manage and view command sets'}
+                  {activeNav === 'system-commands' && '管理系统 Membership OpenAPI 命令库'}
                   {activeNav === 'settings' && 'Configure system settings and preferences'}
                   {activeNav === 'analytics' && 'View analytics and metrics'}
                   {activeNav === 'documentation' && 'Read documentation and guides'}
@@ -166,6 +177,8 @@ const Dashboard = () => {
             )}
           </div>
         </div>
+
+        {activeNav === 'planner' && <TaskHistory />}
 
         {/* 中部：左右布局 - 始终 flex-row */}
         {activeNav === 'planner' ? (
@@ -213,6 +226,8 @@ const Dashboard = () => {
           <div className="flex-1 overflow-hidden">
             <MCPTools />
           </div>
+        ) : activeNav === 'system-commands' ? (
+          <div className="flex-1 overflow-auto"><SystemCommandLibrary /></div>
         ) : activeNav === 'commands' ? (
           <div className="flex-1 overflow-y-auto">
             <CommandSets />

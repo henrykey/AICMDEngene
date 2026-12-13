@@ -55,33 +55,10 @@ class DocIntelClient:
         return categories or [self.category_prefix]
 
     @staticmethod
-    def _response_excerpt(response: httpx.Response, limit: int = 1200) -> str:
-        try:
-            text = response.text or ""
-        except Exception:
-            return ""
-        text = text.strip()
-        if len(text) > limit:
-            return text[:limit] + "...(truncated)"
-        return text
-
-    @staticmethod
-    def _raise_for_status_with_body(
-        response: httpx.Response,
-        operation: str,
-        payload_summary: Dict[str, Any],
-    ) -> None:
+    def _raise_for_status_with_body(response: httpx.Response, operation: str) -> None:
         if response.is_success:
             return
-        body_excerpt = DocIntelClient._response_excerpt(response)
-        logger.error(
-            "DocIntel %s failed: status=%s url=%s payload_summary=%s response_body=%s",
-            operation,
-            response.status_code,
-            response.request.url,
-            payload_summary,
-            body_excerpt,
-        )
+        logger.error("DocIntel %s failed status=%s", operation, response.status_code)
         response.raise_for_status()
 
     async def search_commands(
@@ -98,6 +75,7 @@ class DocIntelClient:
             "query": query,
             "searchMode": "TWO_STAGE",
             "topK": top_k,
+            "n2": max(5, top_k),
             "searchChunks": False,
             "categories": self._categories_for_source_types(source_types),
             "entityType": "command",
@@ -107,6 +85,10 @@ class DocIntelClient:
             payload["metadataFilters"]["source_type"] = source_types
         if source_names:
             payload["metadataFilters"]["source_name"] = source_names
+        if self.search_path.rstrip('/').endswith('/search/commands'):
+            payload = {'query': query, 'searchMode': 'TWO_STAGE', 'topK': top_k, 'n2': max(5, top_k),
+                       'sourceTypes': source_types, 'sourceNames': source_names,
+                       'categories': self._categories_for_source_types(source_types)}
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(
@@ -114,16 +96,65 @@ class DocIntelClient:
                 headers=self._headers(tenant_id, user_id, auth_token),
                 json=payload,
             )
-            self._raise_for_status_with_body(
-                response,
-                "search_commands",
-                {
-                    "tenant_id": tenant_id,
-                    "top_k": top_k,
-                    "source_types": source_types or [],
-                    "source_names": source_names or [],
-                },
-            )
+            self._raise_for_status_with_body(response, 'search_commands')
+        return response.json()
+
+    async def system_publication_status(self, user_id=None, auth_token=None):
+        if not auth_token:
+            raise ValueError('Root session token required')
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.get(f'{self.base_url}/v2/documents/commands/system/publication',
+                                        headers=self._headers(0, user_id, auth_token))
+            response.raise_for_status()
+        return response.json()
+
+    async def set_system_library_enabled(self, enabled, user_id=None, auth_token=None):
+        if not auth_token:
+            raise ValueError('Root session token required')
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.put(f'{self.base_url}/v2/documents/commands/system/enabled',
+                                        headers=self._headers(0, user_id, auth_token), json={'enabled': enabled})
+            response.raise_for_status()
+        return response.json()
+
+    async def begin_system_publication(self, publication_id, revision, source_hash, command_count,
+                                       user_id=None, auth_token=None):
+        return await self._system_publication_request(
+            '/publication/begin', {'publicationId': publication_id, 'revision': revision,
+                                   'sourceHash': source_hash, 'commandCount': command_count},
+            publication_id, 'SYNCING', user_id, auth_token)
+
+    async def finish_system_publication(self, publication_id, success, user_id=None, auth_token=None):
+        action = 'complete' if success else 'fail'
+        return await self._system_publication_request(
+            f'/publication/{publication_id}/{action}', None, publication_id,
+            'READY' if success else 'FAILED', user_id, auth_token)
+
+    async def _system_publication_request(self, path, payload, publication_id, expected_status, user_id, auth_token):
+        if not auth_token:
+            raise ValueError('Root session token required for system command publication')
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(
+                f'{self.base_url}/v2/documents/commands/system{path}',
+                headers=self._headers(0, user_id, auth_token), json=payload)
+            response.raise_for_status()
+        body = response.json()
+        if body.get('publication_id') != publication_id or body.get('status') != expected_status:
+            raise ValueError('Invalid system publication acknowledgment')
+        return body
+
+    async def search_system_commands(self, query, tenant_id, top_k=20, source_types=None,
+                                     user_id=None, auth_token=None):
+        if not auth_token or isinstance(tenant_id, bool) or not isinstance(tenant_id, int) or tenant_id <= 0:
+            raise ValueError('Authenticated business tenant required for shared command retrieval')
+        payload = {'query': query, 'searchMode': 'TWO_STAGE', 'topK': top_k, 'n2': max(5, top_k)}
+        if source_types:
+            payload['sourceTypes'] = source_types
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(
+                f'{self.base_url}/v2/documents/commands/system/search',
+                headers=self._headers(tenant_id, user_id, auth_token), json=payload)
+            response.raise_for_status()
         return response.json()
 
     async def bulk_upsert_command_documents(
@@ -136,23 +167,18 @@ class DocIntelClient:
         if not documents:
             return 0
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        # System publication indexes a batch synchronously, including embeddings.
+        timeout = max(self.timeout, 120.0) if tenant_id == 0 else self.timeout
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(
                 f"{self.base_url}{self.command_sync_path}",
                 headers=self._headers(tenant_id, user_id, auth_token),
                 json={"documents": documents},
             )
-            self._raise_for_status_with_body(
-                response,
-                "bulk_upsert_command_documents",
-                {
-                    "tenant_id": tenant_id,
-                    "document_count": len(documents),
-                    "first_external_id": documents[0].get("externalId") if documents else None,
-                    "first_category": documents[0].get("category") if documents else None,
-                },
-            )
+            self._raise_for_status_with_body(response, 'bulk_upsert_command_documents')
         body = response.json() if response.content else {}
+        if tenant_id == 0 and (type(body.get("synced")) is not int or body["synced"] != len(documents)):
+            raise ValueError("Incomplete system command synchronization response")
         return int(body.get("synced", len(documents)))
 
     async def delete_command_documents(
@@ -165,21 +191,14 @@ class DocIntelClient:
         if not external_ids:
             return 0
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        timeout = max(self.timeout, 120.0) if tenant_id == 0 else self.timeout
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(
                 f"{self.base_url}{self.command_delete_path}",
                 headers=self._headers(tenant_id, user_id, auth_token),
                 json={"externalIds": external_ids},
             )
-            self._raise_for_status_with_body(
-                response,
-                "delete_command_documents",
-                {
-                    "tenant_id": tenant_id,
-                    "external_id_count": len(external_ids),
-                    "first_external_id": external_ids[0] if external_ids else None,
-                },
-            )
+            self._raise_for_status_with_body(response, 'delete_command_documents')
         body = response.json() if response.content else {}
         return int(body.get("deleted", len(external_ids)))
 
@@ -201,3 +220,41 @@ class DocIntelClient:
         )
         results = response.get("results", []) or []
         return len(results) > 0
+
+    async def load_membership_skill(self, tenant_id, user_id=None, auth_token=None, reference=None):
+        """Read fixed business guidance through Membership's authorized Skill reader."""
+        from fastapi import HTTPException
+        import re
+        name = 'membership-management'
+        if not auth_token or isinstance(tenant_id, bool) or not isinstance(tenant_id, int) or tenant_id <= 0:
+            raise HTTPException(401, 'Authenticated business tenant required for system Skill')
+
+        def valid(value):
+            return (isinstance(value, dict) and value.get('name') == name
+                and isinstance(value.get('version'), str)
+                and re.fullmatch(r'[A-Za-z0-9._-]{1,64}', value['version']) and value['version'] not in ('.', '..')
+                and isinstance(value.get('hash'), str) and re.fullmatch(r'[0-9a-f]{64}', value['hash']))
+
+        if reference is not None and not valid(reference):
+            raise HTTPException(409, 'Invalid saved system Skill reference')
+        params = {key: reference[key] for key in ('version', 'hash')} if reference else None
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(self.base_url + '/v2/skills/system/membership-management/instructions',
+                    headers=self._headers(tenant_id, user_id, auth_token), params=params)
+                response.raise_for_status()
+                body = response.json()
+        except httpx.HTTPStatusError as error:
+            code = error.response.status_code
+            raise HTTPException(code if code in (401, 403) else 503, 'System Skill is unavailable') from None
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(503, 'System Skill could not be read') from None
+        if not valid(body):
+            raise HTTPException(502, 'Invalid system Skill identity')
+        selected = {key: body[key] for key in ('name', 'version', 'hash')}
+        if reference is not None and selected != reference:
+            raise HTTPException(409, 'Saved system Skill identity changed')
+        if (not isinstance(body.get('text'), str) or not body['text'].strip()
+                or len(body['text'].encode('utf-8')) > 65536):
+            raise HTTPException(502, 'System Skill instructions are invalid or exceed 64 KiB')
+        return {'reference': selected, 'text': body['text']}

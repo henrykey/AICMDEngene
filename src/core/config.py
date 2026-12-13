@@ -215,6 +215,12 @@ def setup_logging(settings: Settings):
         ]
     )
 
+    # HTTP transport traces include full URLs and may expose query identity or credentials.
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    logging.getLogger('httpcore').setLevel(logging.WARNING)
+    logging.getLogger('pymongo').setLevel(logging.WARNING)
+    logging.getLogger('motor').setLevel(logging.WARNING)
+
 
 # Global settings instance
 settings = Settings()

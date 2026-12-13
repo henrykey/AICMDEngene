@@ -2,6 +2,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from src.services.docintel_client import DocIntelClient
+from src.services.system_command_library import LIBRARY_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -17,8 +18,10 @@ class CommandRetriever:
         remote_min_results: int = 1,
         remote_min_top_score: float = 0.0,
         timeout: int = 30,
+        system_library=None,
     ):
         self.docintel_client = docintel_client
+        self.system_library = system_library
         self.retrieval_top_k = retrieval_top_k
         self.prompt_top_k = prompt_top_k
         self.remote_min_results = remote_min_results
@@ -110,6 +113,51 @@ class CommandRetriever:
                 others.append(candidate)
         return preferred + others
 
+    @staticmethod
+    def _system_contract(command):
+        return {**{k: command[k] for k in ('command', 'summary', 'description', 'parameters', 'response_schema',
+                                            'request_body', 'responses', 'components', 'security', 'tags', 'examples', 'input_schema',
+                                            'output_description', 'use_cases', 'riskLevel', 'available') if k in command},
+                'sourceType': command['source_type'], 'sourceName': LIBRARY_NAME}
+
+    async def _system_and_tenant_results(self, client, goal, tenant_id, limit, source_types, source_names, user_id, auth_token):
+        wants_system = not source_names or bool({'membership', LIBRARY_NAME}.intersection(source_names))
+        if not wants_system:
+            response = await client.search_commands(query=goal, tenant_id=tenant_id, top_k=limit, source_types=source_types,
+                                                    source_names=source_names, user_id=user_id, auth_token=auth_token)
+            return response.get('results', []) or [], {}
+        state = await self.system_library.state()
+        if state.get('sync_status') != 'synced' or not state.get('publication_id'):
+            raise RuntimeError('System command library is not synchronized')
+        shared = await client.search_system_commands(query=goal, tenant_id=tenant_id, top_k=limit,
+                                                     source_types=source_types, user_id=user_id, auth_token=auth_token)
+        commands = await self.system_library.commands(state)
+        inventory = {command['command']: self._system_contract(command) for command in commands}
+        results = []
+        for hit in shared.get('results', []) or []:
+            metadata = hit.get('metadata') or {}
+            name = metadata.get('command')
+            if (metadata.get('source_name') != LIBRARY_NAME or metadata.get('library_source_hash') != state['source_hash']
+                    or metadata.get('library_revision') != state['revision'] or metadata.get('library_publication') != state['publication_id']
+                    or name not in inventory):
+                raise RuntimeError('System command retrieval returned a stale or foreign contract')
+            if inventory[name].get('available') is not False:
+                results.append(dict(hit, system_contract=inventory[name]))
+        # Preserve explicit non-Membership tool sources; stale tenant Membership copies never override the system contract.
+        others = [name for name in source_names or [] if name not in ('membership', LIBRARY_NAME)]
+        if not source_names or others:
+            response = await client.search_commands(query=goal, tenant_id=tenant_id, top_k=limit,
+                                                    source_types=['mcp_tool'] if not source_types else source_types,
+                                                    source_names=others or None, user_id=user_id, auth_token=auth_token)
+            results.extend(hit for hit in response.get('results', []) or []
+                           if (hit.get('metadata') or {}).get('source_name') not in ('membership', LIBRARY_NAME)
+                           and (hit.get('metadata') or {}).get('command') not in inventory)
+        after = await self.system_library.state()
+        if after.get('sync_status') != 'synced' or after.get('publication_id') != state['publication_id'] or after.get('source_hash') != state['source_hash']:
+            raise RuntimeError('System command library changed during retrieval')
+        results.sort(key=lambda hit: float(hit.get('totalScore') or 0), reverse=True)
+        return results, inventory
+
     async def _retrieve_remote(
         self,
         client: DocIntelClient,
@@ -126,17 +174,16 @@ class CommandRetriever:
             raise ValueError(f"{backend_name} client is not configured")
 
         limit = candidate_limit or self.retrieval_top_k
-        response = await client.search_commands(
-            query=goal,
-            tenant_id=tenant_id,
-            top_k=limit,
-            source_types=source_types,
-            source_names=source_names,
-            user_id=user_id,
-            auth_token=auth_token,
-        )
-        results = response.get("results", []) or []
+        inventory = {}
+        if self.system_library is not None:
+            results, inventory = await self._system_and_tenant_results(client, goal, tenant_id, limit, source_types, source_names, user_id, auth_token)
+        else:
+            response = await client.search_commands(
+                query=goal, tenant_id=tenant_id, top_k=limit, source_types=source_types,
+                source_names=source_names, user_id=user_id, auth_token=auth_token)
+            results = response.get("results", []) or []
         raw_candidates = []
+        seen = set()
         top_score = None
         for index, result in enumerate(results):
             if index == 0:
@@ -144,8 +191,9 @@ class CommandRetriever:
                     top_score = float(result.get("totalScore", 0.0))
                 except Exception:
                     top_score = 0.0
-            candidate = self._to_planner_command_from_remote(result)
-            if candidate:
+            candidate = result.get("system_contract") or self._to_planner_command_from_remote(result)
+            if candidate and candidate['command'] not in seen:
+                seen.add(candidate['command'])
                 raw_candidates.append(candidate)
 
         if len(raw_candidates) < self.remote_min_results:
@@ -153,10 +201,12 @@ class CommandRetriever:
         if top_score is not None and top_score < self.remote_min_top_score:
             raise ValueError(f"DocIntel top score below threshold: {top_score}")
 
-        prompt_candidates = self._prioritize_membership_commands_by_intent(
-            self._supplement_membership_commands(raw_candidates),
-            goal,
-        )[: self.prompt_top_k]
+        supplemented = self._supplement_membership_commands(raw_candidates)
+        if inventory:
+            supplemented = [inventory.get(command['command'], command) for command in supplemented
+                            if not command['command'].startswith('MCP.membership.') or command['command'] in inventory]
+        prompt_limit = candidate_limit if candidate_limit is not None else self.prompt_top_k
+        prompt_candidates = self._prioritize_membership_commands_by_intent(supplemented, goal)[:prompt_limit]
         return {
             "raw_candidates": raw_candidates,
             "prompt_candidates": prompt_candidates,
@@ -166,6 +216,7 @@ class CommandRetriever:
                 "remote_top_score": top_score,
                 "raw_candidate_count": len(raw_candidates),
                 "prompt_candidate_count": len(prompt_candidates),
+                "search_query_count": 1,
                 "embedding_provider": backend_name,
                 "embedding_model": f"{backend_name}-managed",
                 "top_commands": [candidate.get("command", "") for candidate in prompt_candidates[:5]],
@@ -182,16 +233,24 @@ class CommandRetriever:
         user_id: Optional[str] = None,
         auth_token: Optional[str] = None,
         preferred_backend: Optional[str] = None,
+        search_queries: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         if preferred_backend not in (None, "docintel"):
             raise ValueError(f"Unsupported command retrieval backend: {preferred_backend}")
         if not self.docintel_client:
             raise RuntimeError("DocIntel command retrieval is not configured")
+        queries = [goal] if search_queries is None else search_queries
+        if (not isinstance(queries, list) or not 1 <= len(queries) <= 8
+                or any(not isinstance(query, str) or not query.strip() or len(query) > 4000 for query in queries)):
+            raise ValueError('Invalid command search queries')
         try:
+            if len(queries) > 1:
+                return await self._retrieve_multiple(goal, queries, tenant_id, candidate_limit, source_types,
+                    source_names, user_id, auth_token)
             return await self._retrieve_remote(
                 self.docintel_client,
                 "docintel",
-                goal,
+                queries[0],
                 tenant_id,
                 candidate_limit,
                 source_types,
@@ -200,5 +259,37 @@ class CommandRetriever:
                 auth_token,
             )
         except Exception as e:
-            logger.error("DocIntel command retrieval failed for tenant=%s: %s", tenant_id, e)
+            logger.error("DocIntel command retrieval failed tenant=%s error_type=%s", tenant_id, type(e).__name__)
             raise RuntimeError(f"DocIntel command retrieval is unavailable: {e}") from e
+
+    async def _retrieve_multiple(self, goal, queries, tenant_id, candidate_limit, source_types,
+                                 source_names, user_id, auth_token):
+        shared = self.system_library is not None and (
+            not source_names or bool({'membership', LIBRARY_NAME}.intersection(source_names)))
+        before = await self.system_library.state() if shared else None
+        batches = []
+        for query in queries:
+            batches.append(await self._retrieve_remote(self.docintel_client, 'docintel', query, tenant_id,
+                candidate_limit, source_types, source_names, user_id, auth_token))
+        if shared:
+            after = await self.system_library.state()
+            if after.get('sync_status') != 'synced' or any(before.get(key) != after.get(key)
+                    for key in ('publication_id', 'source_hash', 'revision')):
+                raise RuntimeError('System command library changed during multi-query retrieval')
+        # Reciprocal rank fusion balances independently scored business outcomes.
+        candidates, scores, raw = {}, {}, {}
+        for batch in batches:
+            raw.update({row['command']: row for row in batch['raw_candidates']})
+            for rank, row in enumerate(batch['prompt_candidates'], 1):
+                name = row['command']
+                candidates.setdefault(name, row)
+                scores[name] = scores.get(name, 0) + 1 / (60 + rank)
+        ranked = sorted(candidates.values(), key=lambda row: scores[row['command']], reverse=True)
+        limit = candidate_limit if candidate_limit is not None else self.prompt_top_k
+        selected = self._prioritize_membership_commands_by_intent(ranked, goal)[:limit]
+        diagnostics = dict(batches[0]['diagnostics'])
+        diagnostics.update(search_query_count=len(queries),
+            remote_candidate_count=sum(batch['diagnostics']['remote_candidate_count'] for batch in batches),
+            raw_candidate_count=len(raw), prompt_candidate_count=len(selected),
+            top_commands=[row['command'] for row in selected[:5]])
+        return {'raw_candidates': list(raw.values()), 'prompt_candidates': selected, 'diagnostics': diagnostics}

@@ -1,0 +1,82 @@
+{
+  "type": "plan_ready",
+  "confidence": 0.95,
+  "plan": [
+    {
+      "step": 1,
+      "description": "查询当前租户中 system_code 为 member.read 的资源，以获取唯一的 resource_id。",
+      "command": "GET /v2/resources",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 7
+        },
+        "query": {
+          "system_code": "member.read",
+          "page": 1,
+          "page_size": 20
+        }
+      }
+    },
+    {
+      "step": 2,
+      "description": "为成员 41 授予 member.read 资源的读取权限（rwx_mask=1），类型为 allow。",
+      "command": "POST /v2/permissions",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 7
+        },
+        "body": {
+          "subject_type": "member",
+          "subject_id": 41,
+          "resource_id": "$.steps[0].response.data[?(@.system_code == 'member.read')].id",
+          "grant_type": "allow",
+          "rwx_mask": 1
+        }
+      }
+    },
+    {
+      "step": 3,
+      "description": "核验成员 41 对 resource=member, action=read 的实际鉴权结果，不传入 org_id。",
+      "command": "POST /v2/permissions/check",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 7
+        },
+        "body": {
+          "member_id": 41,
+          "resource": "member",
+          "action": "read"
+        }
+      }
+    }
+  ],
+  "goalReview": {
+    "covered": true,
+    "requirements": [
+      {
+        "verification_kind": "query",
+        "requirement": "定位当前租户中 system_code 为 member.read 的资源，不创建资源，不配置通配权限",
+        "steps": [
+          1
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "为现有成员 41 授予 member.read 允许权限，仅允许读取（rwx_mask=1），不授予写入或执行",
+        "steps": [
+          2
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "使用 resource=member、action=read 核验成员 41 的实际鉴权结果，不传入 org_id",
+        "steps": [
+          3
+        ]
+      }
+    ],
+    "missing_requirements": [],
+    "unrequested_steps": [],
+    "question": null
+  }
+}
