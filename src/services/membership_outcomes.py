@@ -10,6 +10,7 @@ from src.services.membership_contracts import member_create_payload
 
 CREATE_EFFECT_KINDS = {'member', 'organization', 'role', 'permission_grant'}
 ORGANIZATION_MUTATION_KINDS = {'organization_update', 'organization_status', 'organization_delete'}
+ROLE_MUTATION_KINDS = {'role_update', 'role_delete', 'role_revoke'}
 
 
 def positive_id(value):
@@ -67,6 +68,21 @@ def _organization_profile_hash(row, expected):
     return _organization_hash({key: value for key, value in row.items() if key not in excluded})
 
 
+def _role_profile_hash(row, expected):
+    ignored = {'updatedAt'} if expected else set()
+    ignored.update(expected)
+    if 'name' in expected: ignored.add('originalName')
+    if 'description' in expected: ignored.add('originalDescription')
+    return _organization_hash({key: value for key, value in row.items() if key not in ignored})
+
+
+def _role_assignment_hash(rows, role_id, omit_target):
+    member_roles_hash(rows)
+    normalized = [dict(row, role={'id': role_id}) if row['role']['id'] == role_id else row
+        for row in rows if not (omit_target and row['role']['id'] == role_id)]
+    return _organization_hash(sorted(normalized, key=_organization_hash))
+
+
 def describe_effect(command, params):
     body = params.get('body', {})
     if not isinstance(body, dict):
@@ -92,6 +108,32 @@ def describe_effect(command, params):
                 or 'isTemporary' in body and not isinstance(body['isTemporary'], bool)):
             return None
         return {'kind': 'organization_update', 'org_id': org_id, 'expected': dict(body)}
+    role = re.fullmatch(r'(PATCH|DELETE|POST) /v2/roles/(\{id\}|[0-9]+)(?:/members(?:/(\{memberId\}|[0-9]+))?)?', command)
+    if role:
+        method, literal, member_literal = role.groups()
+        path = params.get('path') or {}
+        role_id = positive_id(path.get('id', literal))
+        if (role_id is None or params.get('query') or set(path) - {'id', 'memberId'}
+                or literal.isdigit() and int(literal) != role_id):
+            return None
+        if '/members' in command:
+            if method == 'POST' and member_literal is None and set(body) == {'memberId'} and set(path) <= {'id'}:
+                return describe_effect('POST /v2/members/{id}/roles', {'path': {'id': body['memberId']}, 'body': {'role_id': role_id}})
+            member_id = positive_id(path.get('memberId', member_literal))
+            if (method != 'DELETE' or member_literal is None or body or member_id is None
+                    or member_literal and member_literal.isdigit() and int(member_literal) != member_id):
+                return None
+            return {'kind': 'role_revoke', 'member_id': member_id, 'target_id': role_id, 'expected': {}}
+        if set(path) - {'id'}:
+            return None
+        if method == 'DELETE' and not body:
+            return {'kind': 'role_delete', 'role_id': role_id, 'expected': {}}
+        if (method != 'PATCH' or not body or set(body) - {'name', 'description', 'active'}
+                or any(key in body and not isinstance(body[key], str) for key in ('name', 'description'))
+                or 'name' in body and not body['name'].strip()
+                or 'active' in body and not isinstance(body['active'], bool)):
+            return None
+        return {'kind': 'role_update', 'role_id': role_id, 'expected': dict(body)}
     deletion = re.fullmatch(r'DELETE /v2/members/(\{id\}|\{member_id\}|[0-9]+)', command)
     if deletion:
         path = params.get('path') or {}
@@ -337,6 +379,8 @@ class MembershipOutcomeVerifier:
     async def before(self, effect):
         if effect['kind'] in ORGANIZATION_MUTATION_KINDS:
             return await self.organization_before(effect)
+        if effect['kind'] in ROLE_MUTATION_KINDS:
+            return await self.role_before(effect)
         if effect['kind'] == 'member_delete':
             profile = await self.read('GET /v2/members/{id}', {'path': {'id': effect['member_id']}})
             if not isinstance(profile, dict) or positive_id(profile.get('id')) != effect['member_id']:
@@ -369,6 +413,85 @@ class MembershipOutcomeVerifier:
         matches = (await self.members(effect['expected']['username']) if effect['kind'] == 'member'
                    else await self.structure_candidates(effect))
         return {'before': 'absent' if not matches else 'present'}
+
+    async def role_before(self, effect):
+        role_id = effect.get('role_id', effect.get('target_id'))
+        role = await self.read('GET /v2/roles/{id}', {'path': {'id': role_id}})
+        if positive_id(role.get('id')) != role_id or positive_id(role.get('org_id')) is None:
+            raise ValueError('Role identity could not be verified')
+        org = await self.read('GET /v2/orgs/{id}', {'path': {'id': role['org_id']}})
+        if positive_id(org.get('tenantId')) != self.tenant_id or positive_id(org.get('id')) != role['org_id']:
+            raise ValueError('Role tenant scope could not be verified')
+        roles = await read_directory(self.client, 'GET /v2/roles', self.auth_token, self.tenant_id)
+        members = await read_directory(self.client, f'GET /v2/roles/{role_id}/members', self.auth_token, self.tenant_id)
+        member_ids = [positive_id(row.get('id')) for row in members]
+        if None in member_ids or len(member_ids) != len(set(member_ids)):
+            raise ValueError('Role members could not be verified')
+        member_ids.sort()
+        permissions = await self.read('GET /v2/roles/{id}/permissions', {'path': {'id': role_id}})
+        if not isinstance(permissions, list):
+            raise ValueError('Role permissions could not be verified')
+        related = [effect['member_id']] if effect['kind'] == 'role_revoke' else member_ids
+        views = []
+        for member_id in related:
+            profile = await self.read('GET /v2/members/{id}', {'path': {'id': member_id}})
+            affiliations = await self.affiliations(member_id, active_only=False)
+            assignments = await self.read('GET /v2/members/{id}/roles', {'path': {'id': member_id}})
+            if positive_id(profile.get('id')) != member_id or not affiliations:
+                raise ValueError('Role member tenant scope could not be verified')
+            views.append({'id': member_id, 'profile_hash': _organization_hash(profile),
+                'orgs_hash': affiliation_hash(affiliations), 'roles_hash': _role_assignment_hash(assignments, role_id, effect['kind'] == 'role_revoke')})
+        return {'role_before': {'version': 1, 'role_id': role_id, 'tenant_id': self.tenant_id,
+            'profile_hash': _role_profile_hash(role, effect['expected']), 'member_ids': member_ids,
+            'permissions_hash': _organization_hash(permissions), 'members': views,
+            'outside_roles_hash': _organization_hash(sorted([row for row in roles if positive_id(row.get('id')) != role_id], key=lambda row: row['id']))}}
+
+    async def observe_role(self, effect):
+        before = effect.get('role_before')
+        role_id = effect.get('role_id', effect.get('target_id'))
+        if (not isinstance(before, dict) or before.get('version') != 1
+                or before.get('role_id') != role_id or before.get('tenant_id') != self.tenant_id):
+            return {'status': 'missing_role_baseline'}
+        roles = await read_directory(self.client, 'GET /v2/roles', self.auth_token, self.tenant_id)
+        outside = sorted([row for row in roles if positive_id(row.get('id')) != role_id], key=lambda row: row['id'])
+        if _organization_hash(outside) != before['outside_roles_hash']:
+            return {'status': 'unrelated_role_changed'}
+        if effect['kind'] == 'role_delete':
+            if before['member_ids'] or any(positive_id(row.get('id')) == role_id for row in roles):
+                return {'status': 'role_deletion_mismatch'}
+            try:
+                await self.read('GET /v2/roles/{id}', {'path': {'id': role_id}})
+                return {'status': 'role_still_present'}
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 404:
+                    raise
+            return {'status': 'verified', 'response': {'id': role_id, 'deleted': True}, 'role_id': role_id, 'outside_roles_hash': before['outside_roles_hash']}
+        role = await self.read('GET /v2/roles/{id}', {'path': {'id': role_id}})
+        if (positive_id(role.get('id')) != role_id or any(role.get(key) != value for key, value in effect['expected'].items())
+                or _role_profile_hash(role, effect['expected']) != before['profile_hash']):
+            return {'status': 'role_definition_mismatch'}
+        permissions = await self.read('GET /v2/roles/{id}/permissions', {'path': {'id': role_id}})
+        if _organization_hash(permissions) != before['permissions_hash']:
+            return {'status': 'role_permissions_changed'}
+        members = await read_directory(self.client, f'GET /v2/roles/{role_id}/members', self.auth_token, self.tenant_id)
+        expected_ids = [mid for mid in before['member_ids'] if effect['kind'] != 'role_revoke' or mid != effect['member_id']]
+        if sorted(row.get('id') for row in members) != expected_ids:
+            return {'status': 'role_members_mismatch'}
+        views = {}
+        for member in before['members']:
+            mid = member['id']
+            profile = await self.read('GET /v2/members/{id}', {'path': {'id': mid}})
+            affiliations = await self.affiliations(mid, active_only=False)
+            assignments = await self.read('GET /v2/members/{id}/roles', {'path': {'id': mid}})
+            if (effect['kind'] == 'role_revoke' and any(positive_id(row['role'].get('id')) == role_id for row in assignments)
+                    or _organization_hash(profile) != member['profile_hash'] or affiliation_hash(affiliations) != member['orgs_hash']
+                    or _role_assignment_hash(assignments, role_id, effect['kind'] == 'role_revoke') != member['roles_hash']):
+                return {'status': 'role_member_preservation_mismatch'}
+            views[str(mid)] = {'profile_hash': _organization_hash(profile), 'orgs_hash': affiliation_hash(affiliations),
+                'roles_hash': member_roles_hash(assignments)}
+        return {'status': 'verified', 'response': role, 'role_id': role_id, 'role_state_hash': _organization_hash(role),
+            'member_views': views, 'role_members_hash': _organization_hash(sorted(row['id'] for row in members)),
+            'outside_roles_hash': before['outside_roles_hash']}
 
     async def organization_directory(self):
         rows = await read_directory(self.client, 'GET /v2/orgs', self.auth_token, self.tenant_id)
@@ -502,6 +625,8 @@ class MembershipOutcomeVerifier:
         return active
 
     async def observe(self, effect, response_id=None):
+        if effect['kind'] in ROLE_MUTATION_KINDS:
+            return await self.observe_role(effect)
         if effect['kind'] in ORGANIZATION_MUTATION_KINDS:
             return await self.observe_organization(effect)
         if effect['kind'] == 'member_delete':
@@ -575,7 +700,10 @@ class MembershipOutcomeVerifier:
                 return {'status': 'mismatch'}
             if any(row.get(key) != value for key, value in effect['expected'].items()):
                 return {'status': 'mismatch'}
-            return {'status': 'verified', 'response': row}
+            result = {'status': 'verified', 'response': row}
+            if effect['kind'] == 'role':
+                result.update(role_id=identifier, role_state_hash=_organization_hash(row))
+            return result
         if effect['kind'] == 'member':
             candidates = await self.members(effect['expected']['username'])
             if len(candidates) != 1:
@@ -702,10 +830,79 @@ def _organization_readback_links(steps, checks, tenant_id):
     return links
 
 
+def _role_readback_links(steps, checks, tenant_id):
+    by_step = {step.step_number: step for step in steps}
+    links = []
+    for read in steps:
+        params = read.request_data or {}; path = params.get('path') or {}; query = params.get('query') or {}
+        if (read.status != 'success' or params.get('body') or any(str(value) != str(tenant_id)
+                for key, value in (params.get('headers') or {}).items() if key.lower() == 'x-tenant-id')):
+            continue
+        role_read = re.fullmatch(r'GET /v2/roles/(\{id\}|[0-9]+)(/members)?', read.command)
+        member_read = re.fullmatch(r'GET /v2/members/(\{id\}|[0-9]+)(?:/(roles|orgs))?', read.command)
+        directory = read.command == 'GET /v2/roles'
+        for check in checks:
+            source = by_step.get(check.get('step'))
+            if (check.get('kind') not in ROLE_MUTATION_KINDS | {'role', 'roles'} or check.get('status') != 'verified'
+                    or check.get('tenant_id') != tenant_id or check.get('execution_id') != read.execution_id
+                    or source is None or source.status != 'success' or source.execution_id != read.execution_id
+                    or source.step_number >= read.step_number):
+                continue
+            effect = describe_effect(source.command, source.request_data or {})
+            role_id = positive_id(check.get('role_id', check.get('target_id')))
+            if not effect or effect['kind'] != check['kind'] or role_id is None:
+                continue
+            if effect['kind'] in ROLE_MUTATION_KINDS:
+                before = (getattr(source, 'effect', None) or {}).get('role_before') or {}
+                if before.get('version') != 1 or before.get('role_id') != role_id or before.get('tenant_id') != tenant_id:
+                    continue
+            matched = False
+            if directory or role_read:
+                if directory or role_read[2]:
+                    data = read.response_data if isinstance(read.response_data, dict) else {}
+                    rows = data.get('data'); meta = data.get('meta') or {}
+                    if (set(query) - {'page', 'page_size', 'limit'} or positive_id(query.get('page', 1)) != 1
+                            or not isinstance(rows, list) or meta.get('total') != len(rows)
+                            or any(not isinstance(row, dict) or positive_id(row.get('id')) is None for row in rows)
+                            or len({row['id'] for row in rows}) != len(rows)):
+                        continue
+                else:
+                    if query or not isinstance(read.response_data, dict): continue
+                    rows = [read.response_data]
+                if role_read and (set(path) - {'id'} or positive_id(path.get('id', role_read[1])) != role_id):
+                    continue
+                if role_read and role_read[2]:
+                    if effect['kind'] == 'roles':
+                        matched = any(positive_id(row['id']) == check.get('member_id') for row in rows)
+                    else:
+                        matched = _organization_hash(sorted(row['id'] for row in rows)) == check.get('role_members_hash')
+                elif effect['kind'] == 'role_delete':
+                    matched = (directory and not any(row['id'] == role_id for row in rows)
+                        and _organization_hash(sorted(rows, key=lambda row: row['id'])) == check.get('outside_roles_hash'))
+                else:
+                    found = [row for row in rows if row.get('id') == role_id]
+                    matched = len(found) == 1 and _organization_hash(found[0]) == check.get('role_state_hash')
+            elif member_read and not query and set(path) <= {'id'}:
+                mid = positive_id(path.get('id', member_read[1])); view = check.get('member_views', {}).get(str(mid))
+                if view:
+                    suffix = member_read[2]
+                    if suffix == 'roles' and isinstance(read.response_data, list):
+                        matched = member_roles_hash(read.response_data) == view['roles_hash']
+                    elif suffix == 'orgs' and isinstance(read.response_data, dict) and isinstance(read.response_data.get('data'), list):
+                        matched = affiliation_hash(read.response_data['data']) == view['orgs_hash']
+                    elif suffix is None:
+                        matched = _organization_hash(read.response_data) == view['profile_hash']
+            if matched:
+                links.append({'step': read.step_number, 'kind': effect['kind'], 'status': 'verified',
+                    'role_id': role_id, 'tenant_id': tenant_id, 'execution_id': read.execution_id, 'evidence_steps': [source.step_number]})
+                break
+    return links
+
+
 def link_readback_evidence(steps, checks, tenant_id):
     """Bind member and authorization readbacks to fresh verified effects in this execution."""
     by_step = {step.step_number: step for step in steps}
-    links = _organization_readback_links(steps, checks, tenant_id)
+    links = _organization_readback_links(steps, checks, tenant_id) + _role_readback_links(steps, checks, tenant_id)
     for step in steps:
         if step.command == 'GET /v2/members' and step.status == 'success':
             params, response = step.request_data or {}, step.response_data

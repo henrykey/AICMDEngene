@@ -25,7 +25,7 @@ from src.services.execution_replanning import repair_snapshot, read_only_command
 from src.services.execution_repository import ExecutionRepository, ExecutionRunLost, ExecutionCancelled
 from src.services.task_lifecycle import TaskLifecycle, MEMBERSHIP_CHAT_TIMEOUT_SECONDS
 from src.services.membership_contracts import MembershipToolFailure, membership_failure
-from src.services.membership_outcomes import CREATE_EFFECT_KINDS, ORGANIZATION_MUTATION_KINDS, MembershipOutcomeVerifier, describe_effect, describe_mcp_effect, evaluate_goal_requirements, link_readback_evidence, positive_id
+from src.services.membership_outcomes import CREATE_EFFECT_KINDS, ORGANIZATION_MUTATION_KINDS, ROLE_MUTATION_KINDS, MembershipOutcomeVerifier, describe_effect, describe_mcp_effect, evaluate_goal_requirements, link_readback_evidence, positive_id
 from src.services.http_client import HTTPClient
 from src.services.membership_client import MembershipClient
 from src.core.config import settings
@@ -895,6 +895,8 @@ class ExecutionEngine:
                         before = {'before': 'unavailable'}
                     if effect['kind'] in ORGANIZATION_MUTATION_KINDS and not before.get('organization_before'):
                         raise ValueError('Cannot verify organization and affected members before writing')
+                    if effect['kind'] in ROLE_MUTATION_KINDS and not before.get('role_before'):
+                        raise ValueError('Cannot verify role and affected members before writing')
                     if effect['kind'] == 'member_delete' and before.get('deletion_before_present') is not True:
                         raise ValueError('Cannot verify deletion target in the authenticated tenant')
                     step.effect = dict(effect, **before, checked_at=datetime.utcnow())
@@ -939,6 +941,8 @@ class ExecutionEngine:
                         before = {'before': 'unavailable'}
                     if effect['kind'] in ORGANIZATION_MUTATION_KINDS and not before.get('organization_before'):
                         raise ValueError('Cannot verify organization and affected members before writing')
+                    if effect['kind'] in ROLE_MUTATION_KINDS and not before.get('role_before'):
+                        raise ValueError('Cannot verify role and affected members before writing')
                     if effect['kind'] == 'member_delete' and before.get('deletion_before_present') is not True:
                         raise ValueError('Cannot verify deletion target in the authenticated tenant')
                     step.effect = dict(effect, **before, checked_at=datetime.utcnow())
@@ -1055,6 +1059,8 @@ class ExecutionEngine:
                     continue
                 if effect['kind'] in ORGANIZATION_MUTATION_KINDS:
                     effect = dict(effect, organization_before=step.effect.get('organization_before'))
+                if effect['kind'] in ROLE_MUTATION_KINDS:
+                    effect = dict(effect, role_before=step.effect.get('role_before'))
                 if effect['kind'] == 'member_delete':
                     effect = dict(effect, **{key: step.effect[key] for key in
                         ('deletion_before_present', 'deletion_role_ids', 'deletion_identity_hashes') if key in step.effect})
@@ -1126,6 +1132,9 @@ class ExecutionEngine:
                 if (effect['kind'] in ORGANIZATION_MUTATION_KINDS and step.effect
                         and all(step.effect.get(key) == value for key, value in effect.items())):
                     effect = dict(effect, organization_before=step.effect.get('organization_before'))
+                if (effect['kind'] in ROLE_MUTATION_KINDS and step.effect
+                        and all(step.effect.get(key) == value for key, value in effect.items())):
+                    effect = dict(effect, role_before=step.effect.get('role_before'))
                 if (effect['kind'] == 'member_delete' and step.effect
                         and all(step.effect.get(key) == value for key, value in effect.items())):
                     effect = dict(effect, **{key: step.effect[key] for key in
@@ -1160,6 +1169,11 @@ class ExecutionEngine:
                         organization_state_hash=observed.get('organization_state_hash'),
                         member_views=observed.get('member_views', {}), affected_org_ids=observed.get('affected_org_ids', []),
                         related_org_views=observed.get('related_org_views', {}), parent_ids=observed.get('parent_ids'))
+                if effect['kind'] in ROLE_MUTATION_KINDS | {'role'}:
+                    check.update(role_id=observed.get('role_id', effect.get('role_id', effect.get('target_id'))),
+                        tenant_id=tenant_id, execution_id=step.execution_id, role_state_hash=observed.get('role_state_hash'),
+                        member_views=observed.get('member_views', {}), role_members_hash=observed.get('role_members_hash'),
+                        outside_roles_hash=observed.get('outside_roles_hash'))
                 if effect['kind'] == 'permission_grant':
                     check.update(member_id=effect['expected']['subject_id'], target_id=effect['expected']['resource_id'],
                         tenant_id=tenant_id, execution_id=step.execution_id)
