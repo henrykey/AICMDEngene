@@ -1,0 +1,198 @@
+{
+  "plan": [
+    {
+      "step": 1,
+      "description": "查询成员列表以获取成员22的ID",
+      "command": "GET /v2/members",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "keyword": "ai_org_20261213_m1",
+          "page": 1,
+          "page_size": 20
+        }
+      }
+    },
+    {
+      "step": 2,
+      "description": "获取角色2的详情以确认其存在且为启用的USER角色",
+      "command": "GET /v2/roles/{id}",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": 2
+        }
+      }
+    },
+    {
+      "step": 3,
+      "description": "为成员22分配角色2，org_id设为1",
+      "command": "POST /v2/roles/grant",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "body": {
+          "member_id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m1')].id",
+          "role_id": 2,
+          "org_id": 1
+        }
+      }
+    },
+    {
+      "step": 4,
+      "description": "激活成员22",
+      "command": "POST /v2/members/{id}/activate",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m1')].id"
+        }
+      }
+    },
+    {
+      "step": 5,
+      "description": "将成员22的主归属设为隔离部门C（org_id=13，relation_type=primary）",
+      "command": "POST /v2/members/{id}/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m1')].id"
+        },
+        "body": {
+          "org_id": 13,
+          "relation_type": "primary"
+        }
+      }
+    },
+    {
+      "step": 6,
+      "description": "移除成员22在默认非激活组织1000000的归属",
+      "command": "DELETE /v2/members/{id}/orgs/{org_id}",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m1')].id",
+          "org_id": 1000000
+        }
+      }
+    },
+    {
+      "step": 7,
+      "description": "读取成员22的详情以核验状态为active",
+      "command": "GET /v2/members/{id}",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m1')].id"
+        }
+      }
+    },
+    {
+      "step": 8,
+      "description": "读取成员22的角色列表以核验USER角色已分配",
+      "command": "GET /v2/members/{id}/roles",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m1')].id"
+        }
+      }
+    },
+    {
+      "step": 9,
+      "description": "读取成员22的组织归属以核验唯一主归属为C（org_id=13）",
+      "command": "GET /v2/members/{id}/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m1')].id"
+        },
+        "query": {
+          "active": true
+        }
+      }
+    }
+  ],
+  "goalReview": {
+    "covered": true,
+    "requirements": [
+      {
+        "verification_kind": "query",
+        "requirement": "查询成员22及角色2的初始状态",
+        "steps": [
+          1,
+          2
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "为成员22授予USER角色2，org_id=1",
+        "steps": [
+          3
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "激活成员22",
+        "steps": [
+          4
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "将成员22的主归属设为隔离部门C（org_id=13，relation_type=primary）",
+        "steps": [
+          5
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "移除成员22在默认非激活组织1000000的归属",
+        "steps": [
+          6
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "核验成员22状态为active",
+        "steps": [
+          7
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "核验成员22已分配USER角色",
+        "steps": [
+          8
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "核验成员22唯一主归属为C（org_id=13）",
+        "steps": [
+          9
+        ]
+      }
+    ],
+    "missing_requirements": [],
+    "unrequested_steps": [],
+    "question": null
+  }
+}

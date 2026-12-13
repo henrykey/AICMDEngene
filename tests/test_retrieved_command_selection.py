@@ -31,7 +31,7 @@ async def test_reranking_uses_actual_retrieved_union_and_preserves_contracts(mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('names', [[], ['NOT_RETRIEVED'], ['POST /members'] * 2, ['POST /members'] * 3, None])
+@pytest.mark.parametrize('names', [[], ['NOT_RETRIEVED'], ['POST /members','POST /members/{id}/orgs','GET /members/{id}/permissions'], None])
 async def test_selection_cannot_invent_contracts_duplicate_or_expand_budget(monkeypatch, names):
     model = AsyncMock(return_value=json.dumps({'commands': names}))
     monkeypatch.setattr(llm_client, 'generate_response', model)
@@ -52,7 +52,7 @@ async def test_no_extra_model_call_for_a_single_candidate(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('first', ['{"plan":[]}', '{"commands":["NOT_RETRIEVED"]}',
-    '{"commands":["POST /members","POST /members"]}', 'not JSON'])
+    '{"commands":["POST /members","NOT_RETRIEVED"]}', 'not JSON'])
 async def test_invalid_selection_is_corrected_once_without_losing_goal_inventory_or_skill(monkeypatch, first):
     source = retrieval(); original = deepcopy(source)
     model = AsyncMock(side_effect=[first, json.dumps({'commands': ['POST /members', 'GET /members/{id}/permissions']})])

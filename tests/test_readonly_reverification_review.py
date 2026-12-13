@@ -7,7 +7,7 @@ from src.models.models import GoalCoverageReview
 from src.services.task_lifecycle import TaskLifecycle
 
 
-async def verify_existing(*, pending=True, read=True, corrected_kind='query', execution_timeout=60, claims=None, pending_reason='no_state_evidence'):
+async def verify_existing(*, pending=True, read=True, corrected_kind='query', execution_timeout=60, claims=None, pending_reason='no_state_evidence', model_timeout=None):
     command = 'GET /v2/members/{id}' if read else 'POST /v2/members'
     plan = [{'step': 1, 'command': command, 'description': 'Existing operation', 'params': {}}]
     tid = 'a' * 32
@@ -23,6 +23,7 @@ async def verify_existing(*, pending=True, read=True, corrected_kind='query', ex
     step = StepExecution(execution_id='execution', step_number=1, command=command, description='Existing operation', status='success')
     service = TaskLifecycle.__new__(TaskLifecycle)
     service.mcp_registry = None
+    service.planning_timeout_resolver = AsyncMock(return_value=model_timeout) if model_timeout else None
     service.get = AsyncMock(side_effect=lambda *args: row)
     async def update(query, changes):
         if claims is not None:
@@ -92,3 +93,16 @@ async def test_old_effect_pending_label_does_not_block_readonly_goal_reclassific
     row, planner, _ = await verify_existing(pending_reason='effect_pending')
     planner.review_completed_task.assert_awaited_once()
     assert row['response']['goalReview']['requirements'][0]['verification_kind'] == 'query'
+
+
+@pytest.mark.asyncio
+async def test_readonly_review_reuses_configured_model_budget_not_business_http_timeout(monkeypatch):
+    import src.services.task_lifecycle as module
+    timeouts=[];claims=[]
+    async def bounded(awaitable, timeout):
+        timeouts.append(timeout);return await awaitable
+    monkeypatch.setattr(module.asyncio,'wait_for',bounded)
+    await verify_existing(execution_timeout=30,model_timeout=480,claims=claims)
+    assert timeouts==[480]
+    initial=claims[0]
+    assert 509 <= (initial['goal_verification_lease_until']-initial['updated_at']).total_seconds() <= 511

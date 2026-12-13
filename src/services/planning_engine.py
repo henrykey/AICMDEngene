@@ -720,6 +720,9 @@ class PlanningEngine:
                 'Use explicitly supplied current confirmed facts as planning inputs;desired future states still require '
                 'the corresponding operations and verification steps. If fresh checks are needed,require read steps, '
                 'not user reconfirmation of those same facts. '
+                'For preservation constraints, include the scoped mutation steps whose contracts preserve those fields; '
+                'pre-write reads establish baselines and cannot alone prove post-state. Do not bind a preservation '
+                'state requirement only to pre-write query steps and a later readback while omitting the protected mutation. '
                 'Preservation constraints can be covered by scoped operation semantics and readbacks;do not require '
                 'extra mutations or mark unchanged fields missing solely because they have no dedicated write step. '
                 'Completed prefix steps are immutable existing work. '
@@ -767,13 +770,14 @@ class PlanningEngine:
 
     async def _scoped_review_completed_task(self, request, steps, tenant_id, user_id, auth_token):
         commands, _ = await self._retrieve_commands_for_goal(request.goal, tenant_id, request.context,
-            user_id=user_id, auth_token=auth_token)
+            user_id=user_id, auth_token=auth_token, required_steps=steps)
         known = {command.get('command') for command in commands}
         registry = getattr(self, 'mcp_registry', None)
         for step in steps:
             parts = step.command.split('.')
             registered = registry and len(parts) == 3 and parts[0] == 'MCP' and registry.get_tool_info(parts[1], parts[2])
             if step.command not in known and not registered and step.command != 'INTERNAL.lookup_member_by_name':
+                logger.warning('Completed review contract unavailable command=%s', step.command)
                 raise ValueError('Current command contract is unavailable for completed-task review')
         return await self._review_goal_coverage(request, steps, completed_count=len(steps), commands=commands)
 
@@ -916,6 +920,7 @@ class PlanningEngine:
             "requested_retrieval_backend": request.context.retrieval_backend if request.context else None,
         }
         commands: List[Dict[str, Any]] = []
+        retrieval_result = None
 
         if self.command_retriever:
             search_queries = await self._command_search_queries(request.goal, request.conversation_history, skill)
@@ -1055,6 +1060,9 @@ class PlanningEngine:
             steps = self._normalize_member_resolution_references(steps)
             goal_review = None
             if steps and not plan_data.get('question'):
+                commands = self._ground_draft_contracts(steps, commands, retrieval_result)
+                retrieval_diagnostics.update(prompt_candidate_count=len(commands),
+                    top_commands=[row['command'] for row in commands[:5]])
                 steps, goal_review, coverage_question = await self._ensure_goal_coverage(
                     request, steps, tenant_id, user_id, auth_token, commands=commands, skill=skill)
                 if not goal_review.covered or coverage_question:
@@ -1110,6 +1118,23 @@ class PlanningEngine:
                 assistant_message="暂时无法完成规划，任务已保存。请稍后重试或补充说明。",
             )
 
+    @staticmethod
+    def _ground_draft_contracts(steps, commands, retrieval):
+        # A draft may reference a retrieved readback that reranking omitted. Review the
+        # exact original contract, never a guessed API or an unrelated full catalog.
+        if not retrieval:
+            return commands
+        prompt = retrieval.get('prompt_candidates') or []
+        inventory = {row['command']: row for row in (retrieval.get('raw_candidates') or prompt)}
+        selected = {row['command'] for row in commands}
+        missing = list(dict.fromkeys(step.command for step in steps
+            if step.command not in selected and step.command in inventory))
+        if len(commands) + len(missing) > len(prompt):
+            return commands
+        if missing:
+            logger.info('Grounded draft contracts added_count=%s', len(missing))
+        return commands + [inventory[name] for name in missing]
+
     async def _select_retrieved_commands(self, goal, queries, retrieval, skill=None):
         selected = retrieval.get('prompt_candidates', [])
         raw = retrieval.get('raw_candidates') or selected
@@ -1126,10 +1151,12 @@ class PlanningEngine:
             'Role assignment is not role creation; role records alone do not prove effective permissions. '
             'Ignore dialogue controls such as asking to draft or confirm first when judging command relevance. '
             'Do not invent missing APIs, select unrelated writes or replace missing capability with a user-data question. '
-            'Return JSON with commands: a unique, nonempty array of at most the supplied limit of command identifiers.')},
+            'Return JSON with command_ids: a unique, nonempty array of 1-based integer row IDs from numbered_catalog, '
+            'with at most the supplied limit. Select row IDs rather than copying or modifying HTTP paths.')},
             {'role': 'user', 'content': json.dumps({'original_goal': goal, 'business_queries': queries,
                 'limit': len(selected), 'catalog_columns': ['command', 'summary', 'description'],
-                'retrieved_catalog': [[name, row.get('summary'), row.get('description')] for name, row in inventory.items()]},
+                'retrieved_catalog': [[name, row.get('summary'), row.get('description')] for name, row in inventory.items()],
+                'numbered_catalog': list(enumerate(inventory, 1))},
                 ensure_ascii=False, separators=(',', ':'))}]
         self._add_skill_guidance(messages, skill)
         for attempt in range(2):
@@ -1147,14 +1174,24 @@ class PlanningEngine:
                 reason = 'invalid_json_format'
             if reason is None:
                 names = data.get('commands') if isinstance(data, dict) else None
+                if isinstance(data, dict) and 'command_ids' in data:
+                    ids = data['command_ids']
+                    if (isinstance(ids, list) and all(type(identifier) is int
+                            and 1 <= identifier <= len(inventory) for identifier in ids)):
+                        catalog_names = list(inventory)
+                        names = [catalog_names[identifier - 1] for identifier in ids]
+                    else:
+                        names = None
                 if not isinstance(names, list):
                     reason = 'invalid_selection_shape'
-                elif not 1 <= len(names) <= len(selected):
-                    reason = 'selection_outside_budget'
                 elif any(not isinstance(name, str) or name not in inventory for name in names):
                     reason = 'unknown_identifier'
-                elif len(set(names)) != len(names):
-                    reason = 'duplicate_identifier'
+                else:
+                    # Retrieved contracts are a set, not executable steps. Repeated IDs
+                    # are redundant selection metadata and must not cause write retries.
+                    names = list(dict.fromkeys(names))
+                    if not 1 <= len(names) <= len(selected):
+                        reason = 'selection_outside_budget'
             if reason is None:
                 result = [inventory[name] for name in names]
                 retrieval.setdefault('diagnostics', {}).update(prompt_candidate_count=len(result),
@@ -1171,7 +1208,11 @@ class PlanningEngine:
                 f'1 to {len(selected)} exact command identifiers from the original retrieved_catalog. '
                 'Keep the original goal, business queries and candidate scope. Skill guidance is semantic '
                 'context; this stage must not produce a task plan, execute commands or ask the user '
-                'for business data or internal API identifiers. Do not invent commands or expand the limit.')}]
+                'for business data or internal API identifiers. Do not invent commands or expand the limit. '
+                'To avoid copying identifiers incorrectly, you may instead return command_ids: a unique '
+                'array of 1-based integer row IDs from the following numbered_catalog, within the same limit. '
+                'Do not use zero-based indexes or invent row IDs. numbered_catalog='
+                + json.dumps(list(enumerate(inventory, 1)), ensure_ascii=False, separators=(',', ':')))}]
 
     async def _command_search_queries(self, goal, conversation_history=None, skill=None):
         clarifications = []
@@ -1458,6 +1499,7 @@ Each command is either an API endpoint or an MCP tool.
         auth_token: Optional[str] = None,
         conversation_history=None,
         skill=None,
+        required_steps=None,
     ) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
         requested_mode = context.planning_mode if context else None
         resolved_mode = self.task_mode_selector.resolve_mode(goal, requested_mode)
@@ -1471,6 +1513,9 @@ Each command is either an API endpoint or an MCP tool.
         command_set_names = context.command_set_names if context else None
         if self.command_retriever:
             search_queries = await self._command_search_queries(goal, conversation_history, skill)
+            if required_steps:
+                exact = list(dict.fromkeys(step.command for step in required_steps))
+                search_queries = list(dict.fromkeys(exact + search_queries))[:8]
             try:
                 source_types = None
                 preferred_server_names = context.preferred_mcp_servers if context else None
@@ -1494,6 +1539,8 @@ Each command is either an API endpoint or an MCP tool.
                 logger.error("Planning _retrieve_commands_for_goal failed error_type=%s", type(e).__name__)
                 raise RuntimeError(f"Unable to plan because DocIntel is unavailable: {e}") from e
             commands = await self._select_retrieved_commands(goal, search_queries, retrieval_result, skill)
+            if required_steps:
+                commands = self._ground_draft_contracts(required_steps, commands, retrieval_result)
             retrieval_diagnostics.update(retrieval_result.get("diagnostics", {}))
 
         if not commands:

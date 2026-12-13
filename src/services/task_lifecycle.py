@@ -4,6 +4,7 @@ import base64
 import json
 import re
 import asyncio
+import logging
 from hashlib import sha256
 from uuid import uuid4
 
@@ -446,7 +447,9 @@ class TaskLifecycle:
             raise HTTPException(409, '仍有未完成或未知操作，请先核对执行结果。')
         if execution.status == 'running' and (not recovery or execution.lease_until is None or execution.lease_until > datetime.utcnow()):
             raise HTTPException(409, '核验仍在运行，请稍后读取状态。')
-        review_timeout = min(120, execution.global_timeout)
+        review_timeout = record.get('planning_timeout_seconds', MEMBERSHIP_CHAT_TIMEOUT_SECONDS)
+        if self.planning_timeout_resolver:
+            review_timeout = await self.planning_timeout_resolver(actor['tenant_id'], actor['member_id'], actor['token'])
         claimed = await self.tasks.update_one(dict(self.scope(task_id, actor), revision=revision, status=record['status']),
             {'$set': {'status': 'verifying', 'revision': revision+1, 'goal_verification_active': True,
                 'goal_verification_lease_until': datetime.utcnow()+timedelta(seconds=review_timeout+30), 'updated_at': datetime.utcnow(),
@@ -471,6 +474,19 @@ class TaskLifecycle:
                 and pending_goal.get('status') == 'pending'
                 and all(read_only_command(step.command, self.mcp_registry, params=step.request_data) for step in steps)):
             review = None
+        verification = record.get('verification') or {}
+        writes = {step.step_number for step in steps if not read_only_command(step.command, self.mcp_registry, params=step.request_data)}
+        if review is not None and writes and verification.get('operation_status') == 'verified':
+            query_steps = {number for item in review.requirements if item.verification_kind == 'query' for number in item.steps}
+            linked_reads = {item['step'] for item in verification.get('checks', [])
+                if item.get('status') == 'verified' and item.get('execution_id') == execution.id
+                and item.get('evidence_steps') and set(item['evidence_steps']) <= writes}
+            if any(item.get('reason') == 'no_state_evidence'
+                    and any(number in query_steps and number < min(writes) for number in item.get('steps', []))
+                    and any(number in linked_reads and number > min(writes) for number in item.get('steps', []))
+                    for item in pending_goal.get('requirements', [])):
+                # Pre-write queries are baselines, not post-state proof. Rebind through the existing reviewer.
+                review = None
         try:
             if review is None:
                 request = TaskRequest(goal=record['goal'], context=record.get('context'),
@@ -481,7 +497,8 @@ class TaskLifecycle:
                 if review.covered and {index for item in review.requirements for index in item.steps} != set(range(1, len(steps)+1)):
                     raise ValueError('Invalid review positions')
             response.update(plan=execution.original_plan, goalReview=review.model_dump())
-        except Exception:
+        except Exception as error:
+            logging.getLogger(__name__).warning('Completed goal review failed error_type=%s', type(error).__name__)
             review = None
             response.update(goalReview=None, assistantMessage='暂时无法复核原目标，请稍后重新核验；已完成操作不会重做。')
         query['goal_verification_lease_until'] = {'$gt': datetime.utcnow()}

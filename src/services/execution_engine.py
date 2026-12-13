@@ -25,7 +25,7 @@ from src.services.execution_replanning import repair_snapshot, read_only_command
 from src.services.execution_repository import ExecutionRepository, ExecutionRunLost, ExecutionCancelled
 from src.services.task_lifecycle import TaskLifecycle, MEMBERSHIP_CHAT_TIMEOUT_SECONDS
 from src.services.membership_contracts import MembershipToolFailure, membership_failure
-from src.services.membership_outcomes import CREATE_EFFECT_KINDS, MembershipOutcomeVerifier, describe_effect, describe_mcp_effect, evaluate_goal_requirements, link_readback_evidence, positive_id
+from src.services.membership_outcomes import CREATE_EFFECT_KINDS, ORGANIZATION_MUTATION_KINDS, MembershipOutcomeVerifier, describe_effect, describe_mcp_effect, evaluate_goal_requirements, link_readback_evidence, positive_id
 from src.services.http_client import HTTPClient
 from src.services.membership_client import MembershipClient
 from src.core.config import settings
@@ -893,6 +893,8 @@ class ExecutionEngine:
                         before = await MembershipOutcomeVerifier(client, tenant_id, auth_token).before(effect)
                     except Exception:
                         before = {'before': 'unavailable'}
+                    if effect['kind'] in ORGANIZATION_MUTATION_KINDS and not before.get('organization_before'):
+                        raise ValueError('Cannot verify organization and affected members before writing')
                     if effect['kind'] == 'member_delete' and before.get('deletion_before_present') is not True:
                         raise ValueError('Cannot verify deletion target in the authenticated tenant')
                     step.effect = dict(effect, **before, checked_at=datetime.utcnow())
@@ -935,6 +937,8 @@ class ExecutionEngine:
                         before = await MembershipOutcomeVerifier(client, tenant_id, auth_token).before(effect)
                     except Exception:
                         before = {'before': 'unavailable'}
+                    if effect['kind'] in ORGANIZATION_MUTATION_KINDS and not before.get('organization_before'):
+                        raise ValueError('Cannot verify organization and affected members before writing')
                     if effect['kind'] == 'member_delete' and before.get('deletion_before_present') is not True:
                         raise ValueError('Cannot verify deletion target in the authenticated tenant')
                     step.effect = dict(effect, **before, checked_at=datetime.utcnow())
@@ -1049,6 +1053,8 @@ class ExecutionEngine:
                     continue
                 if effect['kind'] in CREATE_EFFECT_KINDS and step.effect.get('before') != 'absent':
                     continue
+                if effect['kind'] in ORGANIZATION_MUTATION_KINDS:
+                    effect = dict(effect, organization_before=step.effect.get('organization_before'))
                 if effect['kind'] == 'member_delete':
                     effect = dict(effect, **{key: step.effect[key] for key in
                         ('deletion_before_present', 'deletion_role_ids', 'deletion_identity_hashes') if key in step.effect})
@@ -1081,6 +1087,26 @@ class ExecutionEngine:
         finally:
             await client.close()
 
+    async def _activation_org_changes(self, source, steps, verifier):
+        member = (source.effect or {}).get('member_id')
+        later_changes = []
+        for later in steps:
+            if later.step_number <= source.step_number or later.execution_id != source.execution_id:
+                continue
+            effect = self._describe_effect(later.command, later.request_data, later.response_data)
+            if not effect or effect['kind'] not in {'orgs', 'org_removal'} or effect.get('member_id') != member:
+                continue
+            if later.status != StepStatus.SUCCESS:
+                return {}
+            try:
+                observed = await verifier.observe(effect)
+            except Exception:
+                return {}
+            if observed['status'] != 'verified':
+                return {}
+            later_changes.append(later.step_number)
+        return {'activation_org_change_steps': later_changes} if later_changes else {}
+
     async def _verify_effects(self, steps, tenant_id, auth_token, run_id, user_id):
         client = HTTPClient(base_url=settings.membership_service_url, membership_url=settings.membership_service_url)
         checks = []
@@ -1097,6 +1123,9 @@ class ExecutionEngine:
                 if effect is None:
                     checks.append({'step': step.step_number, 'status': 'unsupported'})
                     continue
+                if (effect['kind'] in ORGANIZATION_MUTATION_KINDS and step.effect
+                        and all(step.effect.get(key) == value for key, value in effect.items())):
+                    effect = dict(effect, organization_before=step.effect.get('organization_before'))
                 if (effect['kind'] == 'member_delete' and step.effect
                         and all(step.effect.get(key) == value for key, value in effect.items())):
                     effect = dict(effect, **{key: step.effect[key] for key in
@@ -1105,6 +1134,8 @@ class ExecutionEngine:
                         and all(step.effect.get(key) == value for key, value in effect.items())):
                     effect = dict(effect, **{key: step.effect[key] for key in
                         ('activation_profile_hash', 'activation_orgs_hash', 'activation_roles_hash') if key in step.effect})
+                if effect['kind'] == 'member_status' and 'activation_orgs_hash' in effect:
+                    effect.update(await self._activation_org_changes(step, steps, verifier))
                 if effect['kind'] == 'member_status' and 'activation_roles_hash' in effect:
                     for later in steps:
                         if later.step_number <= step.step_number:
@@ -1121,6 +1152,14 @@ class ExecutionEngine:
                 except Exception:
                     status = 'unavailable'
                 check = {'step': step.step_number, 'kind': effect['kind'], 'status': status}
+                if effect['kind'] == 'organization':
+                    check.update(org_id=positive_id((observed.get('response') or {}).get('id')),
+                        tenant_id=tenant_id, execution_id=step.execution_id)
+                if effect['kind'] in ORGANIZATION_MUTATION_KINDS:
+                    check.update(org_id=effect['org_id'], tenant_id=tenant_id, execution_id=step.execution_id,
+                        organization_state_hash=observed.get('organization_state_hash'),
+                        member_views=observed.get('member_views', {}), affected_org_ids=observed.get('affected_org_ids', []),
+                        related_org_views=observed.get('related_org_views', {}), parent_ids=observed.get('parent_ids'))
                 if effect['kind'] == 'permission_grant':
                     check.update(member_id=effect['expected']['subject_id'], target_id=effect['expected']['resource_id'],
                         tenant_id=tenant_id, execution_id=step.execution_id)
@@ -1130,6 +1169,8 @@ class ExecutionEngine:
                     member = positive_id(step.response_data.get('id')) if effect['kind'] == 'member' and isinstance(step.response_data, dict) else effect.get('member_id')
                     check.update(member_id=member, target_id=effect.get('target_id'), tenant_id=tenant_id,
                                  execution_id=step.execution_id)
+                if effect['kind'] == 'org_removal' and observed.get('remaining_orgs_hash'):
+                    check['remaining_orgs_hash'] = observed['remaining_orgs_hash']
                 if effect['kind'] == 'member_status' and observed.get('preserved_orgs_hash'):
                     check['preserved_orgs_hash'] = observed['preserved_orgs_hash']
                 if effect['kind'] == 'member_status' and observed.get('preserved_roles_hash'):

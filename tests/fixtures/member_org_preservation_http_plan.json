@@ -1,0 +1,137 @@
+{
+  "plan": [
+    {
+      "step": 1,
+      "description": "查询成员列表以获取成员23的ID",
+      "command": "GET /v2/members",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "query": {
+          "keyword": "ai_org_20261213_m2",
+          "page": 1,
+          "page_size": 20
+        }
+      }
+    },
+    {
+      "step": 2,
+      "description": "获取成员23的详细信息以确认状态及基本资料",
+      "command": "GET /v2/members/{id}",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m2')].id"
+        }
+      }
+    },
+    {
+      "step": 3,
+      "description": "查询成员23现有的组织归属，确认A(11)和D(14)的归属状态",
+      "command": "GET /v2/members/{id}/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m2')].id"
+        },
+        "query": {}
+      }
+    },
+    {
+      "step": 4,
+      "description": "为成员23新增组织C(13)的归属，类型为secondary",
+      "command": "POST /v2/members/{id}/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m2')].id"
+        },
+        "body": {
+          "org_id": 13,
+          "relation_type": "secondary"
+        }
+      }
+    },
+    {
+      "step": 5,
+      "description": "查询成员23的全部组织归属以核验新增结果及保留原有归属",
+      "command": "GET /v2/members/{id}/orgs",
+      "params": {
+        "headers": {
+          "X-Tenant-ID": 1
+        },
+        "path": {
+          "id": "$.steps[0].response.data[?(@.username == 'ai_org_20261213_m2')].id"
+        },
+        "query": {}
+      }
+    }
+  ],
+  "goalReview": {
+    "covered": true,
+    "requirements": [
+      {
+        "verification_kind": "query",
+        "requirement": "读取成员23的基本信息以确认状态及资料",
+        "steps": [
+          1,
+          2
+        ]
+      },
+      {
+        "verification_kind": "query",
+        "requirement": "读取成员23现有的组织归属以确认A(11)和D(14)的状态",
+        "steps": [
+          3
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "将成员23添加到组织C(13)，relation_type为secondary",
+        "steps": [
+          4
+        ]
+      },
+      {
+        "verification_kind": "query",
+        "requirement": "查询成员23的全部组织归属以核验新增结果及保留原有归属",
+        "steps": [
+          5
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "保留成员23的基本资料、状态inactive和角色不变",
+        "steps": [
+          2,
+          5
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "保留A(11)的主归属和D(14)的副归属不变",
+        "steps": [
+          3,
+          5
+        ]
+      },
+      {
+        "verification_kind": "state",
+        "requirement": "不修改其他成员、组织或授权",
+        "steps": [
+          4
+        ]
+      }
+    ],
+    "missing_requirements": [],
+    "unrequested_steps": [],
+    "question": null
+  }
+}

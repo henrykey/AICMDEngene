@@ -127,7 +127,7 @@ async def test_completed_task_review_uses_current_authorized_command_contracts()
     request = TaskRequest(goal='创建 Alice')
     result = await value.review_completed_task(request, [PlanStep(**CREATE)], 7, '19', 'caller')
     assert result.covered
-    assert value._retrieve_commands_for_goal.await_args.kwargs == {'user_id': '19', 'auth_token': 'caller'}
+    assert value._retrieve_commands_for_goal.await_args.kwargs == {'user_id': '19', 'auth_token': 'caller', 'required_steps': [PlanStep(**CREATE)]}
     assert value._review_goal_coverage.await_args.kwargs == {'completed_count': 1, 'commands': contracts}
     value._retrieve_commands_for_goal.return_value = ([], {})
     value._review_goal_coverage.reset_mock()
