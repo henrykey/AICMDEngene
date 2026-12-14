@@ -6,6 +6,9 @@ from src.services.system_command_library import LIBRARY_NAME
 
 logger = logging.getLogger(__name__)
 
+# Member readbacks verify org affiliation and role assignment after writes.
+MEMBER_READBACK_COMMANDS = ('GET /v2/members/{id}/orgs', 'GET /v2/members/{id}/roles')
+
 
 class CommandRetriever:
     """Retrieve the most relevant commands/tools from DocIntel."""
@@ -44,6 +47,15 @@ class CommandRetriever:
             "sourceName": metadata.get("source_name"),
             "tags": metadata.get("tags", []),
         }
+
+    @staticmethod
+    def _ensure_member_readbacks(candidates: List[Dict[str, Any]], inventory: Dict[str, Any]) -> List[Dict[str, Any]]:
+        # Readbacks must reach the rerank pool: supplements appended after the prompt cut never get selected.
+        if not inventory or not any('/v2/members' in str(candidate.get('command', '')) for candidate in candidates):
+            return candidates
+        present = {candidate.get('command') for candidate in candidates}
+        missing = [inventory[name] for name in MEMBER_READBACK_COMMANDS if name in inventory and name not in present]
+        return candidates + missing
 
     def _supplement_membership_commands(self, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if not any(str(candidate.get("command", "")).startswith("MCP.membership.") for candidate in candidates):
@@ -201,6 +213,7 @@ class CommandRetriever:
         if top_score is not None and top_score < self.remote_min_top_score:
             raise ValueError(f"DocIntel top score below threshold: {top_score}")
 
+        raw_candidates = self._ensure_member_readbacks(raw_candidates, inventory)
         supplemented = self._supplement_membership_commands(raw_candidates)
         if inventory:
             supplemented = [inventory.get(command['command'], command) for command in supplemented

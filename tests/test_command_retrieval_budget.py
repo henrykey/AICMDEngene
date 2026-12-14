@@ -55,3 +55,21 @@ async def test_unknown_ui_retrieval_backends_still_fail_before_access(backend):
     with pytest.raises(ValueError, match='Unsupported command retrieval backend'):
         await CommandRetriever(client).retrieve('list', 7, preferred_backend=backend)
     client.search_commands.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_member_readbacks_reach_the_rerank_pool_beyond_the_prompt_cut():
+    names = ['POST /v2/members', 'GET /v2/members', 'POST /v2/members/{id}/orgs', 'POST /v2/members/{id}/roles',
+             'GET /v2/roles/{id}']
+    inventory = {name: {'command': name, 'summary': name, 'sourceName': 'membership'}
+                 for name in names + ['GET /v2/members/{id}/orgs', 'GET /v2/members/{id}/roles']}
+    results = [{'system_contract': inventory[name], 'totalScore': .9 - index / 100}
+               for index, name in enumerate(names)]
+    retriever = CommandRetriever(docintel_client=SimpleNamespace(), prompt_top_k=3, system_library=SimpleNamespace())
+    retriever._system_and_tenant_results = AsyncMock(return_value=(results, inventory))
+    result = await retriever._retrieve_remote(retriever.docintel_client, 'docintel', 'add member and verify', 1,
+                                              candidate_limit=5, source_names=['membership'])
+    raw = [row['command'] for row in result['raw_candidates']]
+    assert 'GET /v2/members/{id}/orgs' in raw
+    assert 'GET /v2/members/{id}/roles' in raw
+    assert len(result['prompt_candidates']) == 5
