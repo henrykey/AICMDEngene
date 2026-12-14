@@ -55,6 +55,10 @@
 
 - Membership assistant privacy and ownership: `.venv/bin/python -m pytest --no-cov tests/test_assistant_log_privacy.py`; `RUN_SYSTEM_COMMAND_MONGO_TEST=1 .venv/bin/python -m pytest --no-cov tests/test_task_security_audit_mongo.py` (synthetic private markers, UUID task databases, no model or real business operations).
 
+- Membership resource lifecycle offline contracts: `.venv/bin/python -m pytest --no-cov tests/test_resource_lifecycle_outcomes.py tests/test_resource_lifecycle_execution.py tests/test_resource_creation_contracts.py tests/test_resource_lookup_contracts.py` (synthetic resources/grants, memory persistence and MockTransport; tenant/identity and authorization failures, lost-response readback without replay; no provider, database or business writes).
+
+- Membership permission lifecycle and recovery: `.venv/bin/python -m pytest --no-cov tests/test_permission_management_lifecycle.py tests/test_permission_revocation_execution.py tests/test_permission_readback_links.py tests/test_permission_readonly_reverification.py tests/test_permission_replacement_execution.py tests/test_permission_grant_outcomes.py tests/test_permission_grant_evidence.py` (synthetic tenant/subject/grant fixtures and MockTransport; exact revoke preservation, same-task replacement, role outcomes and fresh read-only verification without replay; no provider or real business writes).
+
 ## Commit & Pull Request Guidelines
 - Commit history is lightweight and sentence-case (e.g., "Release v1.0.0..."). Keep summaries short and clear.
 - PRs should include a brief summary, testing notes, and screenshots for UI changes.

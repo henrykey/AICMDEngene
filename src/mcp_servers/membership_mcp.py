@@ -15,7 +15,7 @@ from urllib.parse import urljoin
 from ..mcp import BaseMCPServer, Tool, ToolResult
 from ..services.http_client import HTTPClient
 from ..services.membership_directory import DirectoryIncomplete, read_directory
-from ..services.membership_contracts import member_create_payload, membership_failure
+from ..services.membership_contracts import member_create_payload, membership_failure, MembershipToolFailure
 from ..core.config import settings
 from ..services.llm_client import llm_client
 
@@ -50,7 +50,7 @@ class MembershipMCPServer(BaseMCPServer):
         for name in ("create_member", "update_member", "update_member_password", "manage_auth_session",
                      "create_llm_provider", "update_llm_provider", "list_members", "get_member_id", "get_member",
                      "get_member_roles", "get_member_orgs", "assign_role", "assign_member_to_org",
-                     "get_member_effective_permissions", "create_org", "create_role"):
+                     "get_member_effective_permissions", "create_org", "create_role", "create_resource", "lookup_resource"):
             self.tools[name].input_schema["additionalProperties"] = False
 
     def _execution_token(self, value):
@@ -805,7 +805,7 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="lookup_resource",
             description="Resolve a resource ID from resource details such as name or system code",
-            semantic_description="根据资源名称、系统代码、描述或类型解析唯一资源 ID。可直接接收完整资源数组，也可内部自动查询资源列表。 业务副作用：读取或本地展示，不执行成员/组织/角色授权写入；读取仍可能产生访问审计。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 仅对传入数组或资源列表第一页（最多100条）匹配；unique/none 仅针对该候选集，不保证全租户唯一或不存在。",
+            semantic_description="根据稳定编码、名称、描述或类型查找资源。在线查询沿用可信身份/租户及资源读取权限，按现有目录预算读完筛选范围；不能读完则incomplete，不把第一页当全量。稳定编码精确匹配优先于其他资源显示名称，唯一结果按编码再次权威读取，变化或歧义须澄清。返回scope、filters、directory_complete、verified_against_api；系统模板tenant_id=0不冒充租户自有。完整查询没有匹配时正常返回status=not_found、空candidates，不是执行失败，不自动创建；多匹配multiple仍需澄清，鉴权/服务错误或目录未读完整不能当作未找到。显式传入resources（包括空数组）仅在候选集内匹配，不证明全租户唯一、缺失、权限或所有权；写入及需要唯一资源ID的操作仍需服务端检查。只读，不创建资源或授权。",
             use_cases=[
                 "根据自然语言线索获取资源 ID",
                 "为授权、权限检查和资源详情查询提供 resource_id",
@@ -814,7 +814,7 @@ class MembershipMCPServer(BaseMCPServer):
                 "HOST_LOGIN 这个资源的 ID 是多少？",
                 "查找系统 APP 的主机登录资源",
             ],
-            output_description="返回 status、resource_id、matched_resource、candidates，用于后续步骤继续执行。",
+            output_description="返回status、resource_id、matched_resource、candidates及scope/filters/directory_complete/verified_against_api；正常未找到为not_found/空candidates，不提供resource_id。候选数组匹配不等于权威租户查询，多个匹配或鉴权/服务错误仍是明确错误。",
             tags=["membership", "resource", "id_resolution", "lookup", "task_tool"],
             input_schema={
                 "type": "object",
@@ -995,13 +995,13 @@ class MembershipMCPServer(BaseMCPServer):
         self.register_tool(Tool(
             name="create_resource",
             description="Create a new resource",
-            semantic_description="创建资源，用于后续权限点和访问控制。适合先创建 application/system 下的 function 或 data 资源。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。",
+            semantic_description="创建当前业务租户的function/data资源。system_code是资源稳定编码，name是显示名称，不新增应用父级字段或部署应用。先按system_code完整查询当前租户；已有同编码且指定属性完全一致则复用，多条或属性冲突需澄清。系统模板回退不等于租户自有记录。创建本身需要resource.create、resource.admin、system.admin或现有通配权限，查重需要资源读取权，沿用Membership的可信身份及目标租户检查；工具参数不授予权限。创建资源不向成员或角色授予权限。预检失败不派发写入；写后超时不能盲目重放，实际资料仍须权威读回。",
             use_cases=[
                 "创建应用资源",
                 "为授权准备新的资源对象",
             ],
             natural_language_examples=[
-                "创建 APP 系统下的 HOST_LOGIN 资源",
+                "登记 APP.HOST_LOGIN 功能资源",
                 "新增一个 data 类型资源",
             ],
             output_description="返回原始 Resource 响应；创建资源本身不向成员或角色授予访问权限。",
@@ -1011,11 +1011,11 @@ class MembershipMCPServer(BaseMCPServer):
                 "properties": {
                     "system_code": {
                         "type": "string",
-                        "description": "System code for the resource"
+                        "description": "资源稳定编码，例如 APP.HOST_LOGIN；不是额外的应用父级ID"
                     },
                     "name": {
                         "type": "string",
-                        "description": "Resource name"
+                        "description": "资源显示名称，与稳定编码分开"
                     },
                     "type": {
                         "type": "string",
@@ -2024,33 +2024,14 @@ class MembershipMCPServer(BaseMCPServer):
     ) -> tuple[str, Optional[Dict[str, Any]]]:
         if resource_id:
             return str(resource_id), None
-        if not query:
-            raise ValueError("Either resource_id or query is required")
-
-        params: Dict[str, Any] = {"query": {"page": 1, "page_size": 100}}
-        if system_code:
-            params["query"]["system_code"] = system_code
-        if resource_type:
-            params["query"]["type"] = resource_type
-
-        response = await self.http_client.execute(
-            command="GET /v2/resources",
-            params=params,
-            auth_token=self._execution_token(auth_token),
-            tenant_id=self._execution_tenant(tenant_id),
-        )
-        resources = response.get("data", response.get("resources", []))
-        candidates = [item for item in resources if isinstance(item, dict)]
-        matches = self._resolve_generic_matches(candidates, query, ["name", "system_code", "description", "type"])
-        if len(matches) == 1:
-            resource = matches[0]
-            resolved_resource_id = resource.get("id")
-            if resolved_resource_id is None:
-                raise ValueError(f"Resolved resource '{query}' but no id was returned")
-            return str(resolved_resource_id), resource
-        if not matches:
-            raise ValueError(f"No resource matched query '{query}'")
-        raise ValueError(f"Multiple resources matched query '{query}'")
+        result = await self.lookup_resource(query=query, system_code=system_code, resource_type=resource_type,
+            auth_token=auth_token, tenant_id=tenant_id)
+        if not result.is_error and result.data.get('status') == 'not_found':
+            result = ToolResult.error(content=result.content, error_code='RESOURCE_NOT_FOUND',
+                data={'failure': {'kind': 'validation', 'dispatched': False}})
+        if result.is_error:
+            raise MembershipToolFailure(result)
+        return str(result.data['resource_id']), result.data['matched_resource']
 
     async def _resolve_org_id(
         self,
@@ -2448,6 +2429,30 @@ class MembershipMCPServer(BaseMCPServer):
                 error_code="LOOKUP_ROLE_FAILED",
             )
 
+    def _validate_resource_candidates(self, rows, tenant_id=None, system_code=None, resource_type=None):
+        if (not isinstance(rows, list) or any(not isinstance(row, dict) or isinstance(row.get('id'), bool)
+                or not isinstance(row.get('id'), int) or row['id'] <= 0 for row in rows)
+                or len({row['id'] for row in rows}) != len(rows)):
+            raise ValueError("资源候选身份不完整或重复，请重新读取。")
+        if tenant_id is not None and (any(isinstance(row.get('tenant_id'), bool) or not isinstance(row.get('tenant_id'), int)
+                or row['tenant_id'] not in (0, tenant_id) or not isinstance(row.get('system_code'), str)
+                or not row['system_code'].strip() or system_code is not None and row['system_code'] != system_code
+                or resource_type is not None and str(row.get('type', '')).lower() != resource_type.lower() for row in rows)
+                or system_code is not None and len({row['tenant_id'] for row in rows}) > 1):
+            raise ValueError("无法确认资源目录的租户或筛选范围，请重新读取。")
+
+    async def _read_resource_directory(self, token, tenant_id, system_code=None, resource_type=None):
+        query = {}
+        if system_code is not None: query['system_code'] = system_code
+        if resource_type is not None: query['type'] = resource_type
+        rows = await read_directory(self.http_client, "GET /v2/resources", token, tenant_id, query=query)
+        self._validate_resource_candidates(rows, tenant_id, system_code, resource_type)
+        return rows
+
+    def _resource_lookup_matches(self, rows, query, fields):
+        codes = [row for row in rows if row.get('system_code') == query] if 'system_code' in fields else []
+        return codes or self._resolve_generic_matches(rows, query, fields)
+
     async def lookup_resource(
         self,
         query: str,
@@ -2458,74 +2463,57 @@ class MembershipMCPServer(BaseMCPServer):
         auth_token: Optional[str] = _UNSET,
         tenant_id: Optional[int] = _UNSET,
     ) -> ToolResult:
-        """Resolve a resource ID from resource details or by querying the membership service."""
+        """Resolve within complete visible API results or explicitly unverified supplied candidates."""
+        supplied = resources is not None
+        filters = {}
         try:
-            if not query or not str(query).strip():
-                return ToolResult.error(
-                    content="Resource query cannot be empty",
-                    error_code="INVALID_RESOURCE_QUERY",
-                )
-
+            if not isinstance(query, str) or not query.strip():
+                raise ValueError("请提供资源编码或查询条件。")
             fields = match_fields or ["name", "system_code", "description", "type"]
-
-            candidate_resources = resources
-            if not candidate_resources:
-                effective_token = self._execution_token(auth_token)
-                effective_tenant = self._execution_tenant(tenant_id)
-                if not effective_token:
-                    return ToolResult.error(
-                        content="Authentication required to fetch resources for resource ID resolution.",
-                        error_code="AUTH_REQUIRED",
-                    )
-                params: Dict[str, Any] = {"query": {"page": 1, "page_size": 100}}
-                if system_code:
-                    params["query"]["system_code"] = system_code
-                if resource_type:
-                    params["query"]["type"] = resource_type
-                response = await self.http_client.execute(
-                    command="GET /v2/resources",
-                    params=params,
-                    auth_token=effective_token,
-                    tenant_id=effective_tenant,
-                )
-                candidate_resources = response.get("data", response.get("resources", []))
-
-            candidate_resources = [item for item in (candidate_resources or []) if isinstance(item, dict)]
-            matches = self._resolve_generic_matches(candidate_resources, query, fields)
-
+            if not isinstance(fields, list) or any(not isinstance(field, str) or not field.strip() for field in fields):
+                raise ValueError("请使用字段名称数组指定资源匹配范围。")
+            for key, value in (('system_code', system_code), ('type', resource_type)):
+                if value is not None:
+                    if not isinstance(value, str) or not value.strip():
+                        raise ValueError("请提供有效的资源筛选条件。")
+                    filters[key] = value
+            if supplied:
+                self._validate_resource_candidates(resources)
+                candidates = [row for row in resources if (system_code is None or row.get('system_code') == system_code)
+                    and (resource_type is None or str(row.get('type', '')).lower() == resource_type.lower())]
+            else:
+                token = self._execution_token(auth_token); tenant = int(self._execution_tenant(tenant_id))
+                candidates = await self._read_resource_directory(token, tenant, system_code, resource_type)
+            matches = self._resource_lookup_matches(candidates, query, fields)
+            if len(matches) == 1 and not supplied:
+                current = await self._read_resource_directory(token, tenant, matches[0]['system_code'], resource_type)
+                current_matches = self._resource_lookup_matches(current, query, fields)
+                if len(current_matches) != 1:
+                    if not current_matches:
+                        raise ValueError("资源在核对期间已变化，请重新查询。")
+                    matches = current_matches
+                elif current_matches[0] != matches[0]:
+                    raise ValueError("资源在核对期间已变化，请重新查询。")
+            scope = {'scope': 'provided_candidates' if supplied else 'tenant_visible', 'filters': filters,
+                'directory_complete': not supplied, 'verified_against_api': not supplied}
             if len(matches) == 1:
                 resource = matches[0]
-                result = {
-                    "status": "unique",
-                    "query": query,
-                    "resource_id": resource.get("id"),
-                    "matched_resource": resource,
-                    "reason": "matched using exact resource fields",
-                    "match_method": "deterministic",
-                }
-                return ToolResult.success(
-                    content=f"Resolved resource '{query}' to ID {resource.get('id')}",
-                    data=result,
-                )
-
+                return ToolResult.success(content=f"Resolved resource '{query}' to ID {resource['id']}", data=dict(scope,
+                    status='unique', query=query, resource_id=resource['id'], matched_resource=resource,
+                    reason='matched within the declared scope', match_method='deterministic'))
             if not matches:
-                return ToolResult.error(
-                    content=f"No resource matched query '{query}'",
-                    error_code="RESOURCE_NOT_FOUND",
-                    data={"status": "not_found", "query": query},
-                )
-
-            return ToolResult.error(
-                content=f"Multiple resources matched query '{query}'",
-                error_code="MULTIPLE_RESOURCE_MATCHES",
-                data={"status": "multiple", "query": query, "candidates": matches[:10]},
-            )
-        except Exception as e:
-            logger.error("Membership lookup_resource failed error_type=%s", type(e).__name__)
-            return ToolResult.error(
-                content=f"Failed to resolve resource ID: {str(e)}",
-                error_code="LOOKUP_RESOURCE_FAILED",
-            )
+                return ToolResult.success(content="在本次查询范围内未找到资源。",
+                    data=dict(scope, status='not_found', query=query, candidates=[]))
+            return ToolResult.error(content="找到多个匹配资源，请用编码、类型或ID明确目标。",
+                error_code='MULTIPLE_RESOURCE_MATCHES',
+                data=dict(scope, status='multiple', query=query, candidates=matches[:10],
+                    failure={'kind': 'validation', 'dispatched': False}))
+        except Exception as error:
+            result = membership_failure(error, 'LOOKUP_RESOURCE_FAILED', dispatched=False)
+            result.data.update(status='incomplete' if isinstance(error, DirectoryIncomplete) else 'unavailable',
+                scope='provided_candidates' if supplied else 'tenant_visible', filters=filters,
+                directory_complete=False, verified_against_api=False)
+            return result
 
     async def create_member(
         self, username: str, email: str, password: Optional[str] = None, is_virtual: bool = False,
@@ -4443,34 +4431,36 @@ class MembershipMCPServer(BaseMCPServer):
         auth_token: Optional[str] = _UNSET,
         tenant_id: Optional[int] = _UNSET,
     ) -> ToolResult:
-        """Create a new resource."""
+        """Create or reuse the exact tenant resource using the current Membership contract."""
+        dispatched = False
         try:
-            payload: Dict[str, Any] = {
-                "system_code": system_code,
-                "name": name,
-                "type": type,
-                "access_mode": access_mode or "whitelist",
-            }
-            if description:
+            effective_token = self._execution_token(auth_token)
+            effective_tenant = int(self._execution_tenant(tenant_id))
+            if any(not isinstance(value, str) or not value.strip() for value in (system_code, name)):
+                raise ValueError("请提供资源的稳定编码和显示名称。")
+            if type not in ("function", "data") or access_mode not in ("whitelist", "blacklist"):
+                raise ValueError("请明确资源类型和访问模式。")
+            if description is not None and not isinstance(description, str):
+                raise ValueError("请用文字描述资源。")
+            payload = {"system_code": system_code, "name": name, "type": type, "access_mode": access_mode}
+            if description is not None:
                 payload["description"] = description
-
+            rows = await self._read_resource_directory(effective_token, effective_tenant, system_code)
+            owned = [row for row in rows if row["tenant_id"] == effective_tenant]
+            if len(owned) > 1:
+                raise ValueError("当前租户有多个同编码资源，请明确目标。")
+            if owned:
+                if any(owned[0].get(key) != value for key, value in dict(payload, active=True).items()):
+                    raise ValueError("已有同编码资源，但属性与要求不同，请确认如何处理。")
+                return ToolResult.success(content="已有完全匹配的租户资源，已复用。", data=owned[0])
+            dispatched = True
             response = await self.http_client.execute(
-                command="POST /v2/resources",
-                params={"body": payload},
-                auth_token=self._execution_token(auth_token),
-                tenant_id=self._execution_tenant(tenant_id),
+                command="POST /v2/resources", params={"body": payload},
+                auth_token=effective_token, tenant_id=effective_tenant,
             )
-
-            return ToolResult.success(
-                content=f"Created resource {name}",
-                data=response,
-            )
-        except Exception as e:
-            logger.error("Membership create_resource failed error_type=%s", type(e).__name__)
-            return ToolResult.error(
-                content=f"Failed to create resource: {str(e)}",
-                error_code="CREATE_RESOURCE_FAILED",
-            )
+            return ToolResult.success(content="资源创建请求已完成，实际资料仍需核验。", data=response)
+        except Exception as error:
+            return membership_failure(error, "CREATE_RESOURCE_FAILED", dispatched=dispatched)
 
     def _org_name_semantic_key(self, name: str) -> str:
         """Build a normalized semantic key for organization names."""

@@ -15,7 +15,7 @@ CASES = {
     'get_org': {'org_id': '2'}, 'create_org': {'name': 'New Office'}, 'lookup_resource': {'query': 'Members'},
     'get_subject_permissions': {'subject_type': 'member', 'subject_id': '20'},
     'get_member_effective_permissions': {'member_id': '20'}, 'get_member_roles': {'member_id': '20'},
-    'create_resource': {'system_code': 'test-resource', 'name': 'Test Resource', 'type': 'RESOURCE'},
+    'create_resource': {'system_code': 'test-resource', 'name': 'Test Resource', 'type': 'function'},
     'update_org': {'org_id': '2', 'name': 'Updated Department'}, 'delete_org': {'org_id': '2'},
     'assign_member_to_org': {'member_id': '20', 'org_id': '2'}, 'get_member_orgs': {'member_id': '20'},
     'remove_member_from_org': {'member_id': '20', 'org_id': '2'}, 'get_org_hierarchy': {'org_id': '2'},
@@ -55,7 +55,10 @@ async def test_registered_tool_request_contract_reaches_only_stubbed_http(tool_n
         if path == '/v2/members': return page([member])
         if path == '/v2/orgs': return page([org])
         if path == '/v2/roles': return page([role])
-        if path == '/v2/resources': return page([{'id': 1, 'system_code': 'member', 'name': 'Members', 'type': 'RESOURCE'}])
+        if path == '/v2/resources':
+            resources = [{'id': 1, 'tenant_id': 1, 'system_code': 'member', 'name': 'Members', 'type': 'function', 'access_mode': 'whitelist', 'active': True}]
+            code = (params.get('query') or {}).get('system_code')
+            return page([row for row in resources if code is None or row['system_code'] == code])
         if '/members/' in path and path.endswith('/permissions'): return {'member_id': 20, 'direct_permissions': [], 'role_permissions': []}
         if '/roles/' in path and path.endswith('/permissions'): return []
         if '/members/' in path and path.endswith('/roles'): return page([{'role': role, 'org_id': 2}])

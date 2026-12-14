@@ -34,7 +34,7 @@ def verifier(rows=None, allowed=True, definition=None, affiliation=None):
 def test_explicit_member_grant_is_a_supported_effect_but_unproved_variants_are_not():
     effect = describe_effect('POST /v2/permissions', {'body': BODY})
     assert effect == {'kind': 'permission_grant', 'expected': BODY}
-    for values in [dict(BODY, subject_type='role'), dict(BODY, subject_type='org'), dict(BODY, subject_id=True),
+    for values in [dict(BODY, subject_type='org'), dict(BODY, subject_id=True),
                    dict(BODY, resource_id=-1), dict(BODY, resource_id=0), dict(BODY, rwx_mask=True),
                    dict(BODY, rwx_mask=8), dict(BODY, org_id=12), dict(BODY, grant_type='ALLOW'), dict(BODY, grant_type=[]), dict(BODY, grant_type={}),
                    {key: value for key, value in BODY.items() if key != 'grant_type'}]:

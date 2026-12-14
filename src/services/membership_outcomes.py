@@ -8,7 +8,8 @@ from src.services.membership_directory import read_directory
 from src.services.membership_contracts import member_create_payload
 
 
-CREATE_EFFECT_KINDS = {'member', 'organization', 'role', 'permission_grant'}
+CREATE_EFFECT_KINDS = {'member', 'organization', 'role', 'permission_grant', 'role_permission_grant', 'resource'}
+RESOURCE_EFFECT_KINDS = {'resource', 'resource_update', 'resource_delete'}
 ORGANIZATION_MUTATION_KINDS = {'organization_update', 'organization_status', 'organization_delete'}
 ROLE_MUTATION_KINDS = {'role_update', 'role_delete', 'role_revoke'}
 
@@ -87,6 +88,37 @@ def describe_effect(command, params):
     body = params.get('body', {})
     if not isinstance(body, dict):
         return None
+    resource = re.fullmatch(r'(POST|PUT|DELETE) /v2/resources(?:/(\{id\}|[0-9]+))?', command)
+    if resource:
+        method, literal = resource.groups()
+        path = params.get('path') or {}
+        if params.get('query') or set(path) - {'id'}:
+            return None
+        if method == 'POST':
+            if literal or path or set(body) - {'system_code', 'name', 'description', 'type', 'access_mode', 'active'}:
+                return None
+            if any(not isinstance(body.get(key), str) or not body[key].strip() for key in ('system_code', 'name', 'type')):
+                return None
+            if 'active' in body and body['active'] is not True:
+                return None
+            expected = dict(body, access_mode=body.get('access_mode', 'whitelist'), active=True)
+        else:
+            resource_id = positive_id(path.get('id', literal))
+            if (literal is None or resource_id is None or literal.isdigit() and int(literal) != resource_id):
+                return None
+            if method == 'DELETE':
+                return None if body else {'kind': 'resource_delete', 'resource_id': resource_id, 'expected': {}}
+            if not body or set(body) - {'name', 'description', 'type', 'access_mode', 'active'}:
+                return None
+            expected = dict(body)
+        if ('name' in expected and (not isinstance(expected['name'], str) or not expected['name'].strip())
+                or 'description' in expected and expected['description'] is not None and not isinstance(expected['description'], str)
+                or 'type' in expected and expected['type'] not in ('function', 'data')
+                or 'access_mode' in expected and expected['access_mode'] not in ('whitelist', 'blacklist')
+                or 'active' in expected and not isinstance(expected['active'], bool)):
+            return None
+        return ({'kind': 'resource', 'expected': expected} if method == 'POST'
+                else {'kind': 'resource_update', 'resource_id': resource_id, 'expected': expected})
     organization = re.fullmatch(r'(PATCH|DELETE|POST) /v2/orgs/(\{id\}|[0-9]+)(?:/(activate|deactivate))?', command)
     if organization:
         method, literal, action = organization.groups()
@@ -182,17 +214,38 @@ def describe_effect(command, params):
             return None
         return {'kind': 'org_supervisor', 'org_id': org_id, 'target_id': role_id,
                 'expected': {'supervisor_role_id': role_id}}
+    role_permission_removal = re.fullmatch(r'DELETE /v2/roles/(\{id\}|[0-9]+)/permissions/(\{permission_id\}|[0-9]+)', command)
+    if role_permission_removal:
+        path = params.get('path') or {}
+        role = positive_id(path.get('id', role_permission_removal[1]))
+        resource = positive_id(path.get('permission_id', role_permission_removal[2]))
+        if role is None or resource is None or body or params.get('query') or set(path) - {'id', 'permission_id'}:
+            return None
+        return {'kind': 'permission_revoke', 'role_id': role, 'resource_id': resource}
+    revocation = re.fullmatch(r'DELETE /v2/permissions/(\{id\}|[0-9]+)', command)
+    if revocation:
+        path = params.get('path') or {}
+        identifier = positive_id(path.get('id', revocation[1]))
+        if identifier is None or body or params.get('query') or set(path) - {'id'}:
+            return None
+        return {'kind': 'permission_revoke', 'permission_id': identifier}
+    if command == 'POST /v2/permissions/revoke':
+        if (set(body) != {'member_id', 'permission_id'} or params.get('path') or params.get('query')
+                or positive_id(body['member_id']) is None or positive_id(body['permission_id']) is None):
+            return None
+        return {'kind': 'permission_revoke', 'member_id': positive_id(body['member_id']),
+                'resource_id': positive_id(body['permission_id'])}
     if command == 'POST /v2/permissions':
         required = {'subject_type', 'subject_id', 'resource_id', 'grant_type', 'rwx_mask'}
         if not required <= body.keys() or set(body) - required - {'expires_at'}:
             return None
-        if (body['subject_type'] != 'member' or positive_id(body['subject_id']) is None
+        if (body['subject_type'] not in {'member', 'role'} or positive_id(body['subject_id']) is None
                 or positive_id(body['resource_id']) is None or not isinstance(body['grant_type'], str)
                 or body['grant_type'] not in {'allow', 'deny'}
                 or isinstance(body['rwx_mask'], bool) or not isinstance(body['rwx_mask'], int)
                 or not 0 <= body['rwx_mask'] <= 7):
             return None
-        return {'kind': 'permission_grant', 'expected': dict(body,
+        return {'kind': 'permission_grant' if body['subject_type'] == 'member' else 'role_permission_grant', 'expected': dict(body,
             subject_id=positive_id(body['subject_id']), resource_id=positive_id(body['resource_id']))}
     if command == 'POST /v2/members':
         allowed = {'username', 'email', 'fullName', 'nickname', 'phone', 'isVirtual', 'agentType', 'ownerMemberId'}
@@ -242,6 +295,13 @@ def describe_effect(command, params):
 
 
 def describe_mcp_effect(command, params):
+    if command == 'MCP.membership.create_resource':
+        body = {key: value for key, value in params.items() if key not in {'auth_token', 'tenant_id'}}
+        # None means omitted; an explicit empty description must remain observable.
+        if body.get('description') is None:
+            body.pop('description', None)
+        body['access_mode'] = body.get('access_mode', 'whitelist')
+        return describe_effect('POST /v2/resources', {'body': body})
     if command == 'MCP.membership.delete_member':
         if set(params) - {'member_id', 'auth_token', 'tenant_id'}:
             return None
@@ -326,8 +386,8 @@ class MembershipOutcomeVerifier:
     async def grant_records(self, effect):
         expected = effect['expected']
         rows = await read_directory(self.client, 'GET /v2/permissions', self.auth_token, self.tenant_id,
-            query={'subject_type': 'member', 'subject_id': expected['subject_id'], 'resource_id': expected['resource_id']})
-        if any(positive_id(row.get('tenant_id')) != self.tenant_id or row.get('subject_type') != 'member'
+            query={'subject_type': expected['subject_type'], 'subject_id': expected['subject_id'], 'resource_id': expected['resource_id']})
+        if any(positive_id(row.get('tenant_id')) != self.tenant_id or row.get('subject_type') != expected['subject_type']
                 or positive_id(row.get('subject_id')) != expected['subject_id']
                 or positive_id(row.get('resource_id')) != expected['resource_id']
                 or positive_id(row.get('id')) is None or not isinstance(row.get('grant_type'), str)
@@ -355,6 +415,10 @@ class MembershipOutcomeVerifier:
                     return {'status': 'expired'}
             except (ValueError, TypeError, AttributeError):
                 raise ValueError('Grant expiry could not be verified') from None
+        if effect['kind'] == 'role_permission_grant':
+            await self.permission_subject(row)
+            # A role grant is a record, not a claim about any member's effective decision.
+            return {'status': 'verified', 'response': row}
         if not await self.affiliations(expected['subject_id']):
             return {'status': 'missing_tenant_membership'}
         definition = await self.read('GET /v2/permissions/{id}', {'path': {'id': expected['resource_id']}})
@@ -376,7 +440,75 @@ class MembershipOutcomeVerifier:
             return {'status': 'authorization_mismatch', 'authorization': decision}
         return {'status': 'verified', 'response': row, 'authorization': decision}
 
+    async def permission_subject(self, row):
+        if row.get('subject_type') == 'member':
+            if not await self.affiliations(positive_id(row.get('subject_id')), active_only=False):
+                raise ValueError('Permission member tenant ownership could not be verified')
+        elif row.get('subject_type') == 'role':
+            role = await self.read('GET /v2/roles/{id}', {'path': {'id': positive_id(row.get('subject_id'))}})
+            orgs = await self.organization_directory()
+            if (not isinstance(role, dict) or positive_id(role.get('id')) != positive_id(row.get('subject_id'))
+                    or positive_id(role.get('org_id', role.get('orgId'))) not in {positive_id(x.get('id')) for x in orgs}):
+                raise ValueError('Permission role tenant ownership could not be verified')
+        else:
+            raise ValueError('Permission subject is unsupported')
+
+    async def permission_directory(self):
+        rows = await read_directory(self.client, 'GET /v2/permissions', self.auth_token, self.tenant_id)
+        if (any(not isinstance(row, dict) or positive_id(row.get('id')) is None
+                or positive_id(row.get('tenant_id')) != self.tenant_id for row in rows)
+                or len({row['id'] for row in rows}) != len(rows)):
+            raise ValueError('Permission directory scope could not be verified')
+        return sorted([{k: v for k, v in row.items() if k != 'resource_name'} for row in rows], key=lambda x: x['id'])
+
+    async def permission_before(self, effect):
+        rows = await self.permission_directory()
+        matches = [row for row in rows if (row['id'] == effect['permission_id'] if 'permission_id' in effect else
+            row.get('subject_type') == ('member' if 'member_id' in effect else 'role')
+            and row.get('subject_id') == effect.get('member_id', effect.get('role_id'))
+            and row.get('resource_id') == effect['resource_id'])]
+        if len(matches) != 1:
+            raise ValueError('Permission revocation target is missing or ambiguous')
+        row = matches[0]
+        await self.permission_subject(row)
+        return {'permission_before': {'version': 1, 'tenant_id': self.tenant_id,
+            'effect': dict(effect), 'record_id': row['id'],
+            'target': {k: row[k] for k in ('subject_type', 'subject_id', 'resource_id')},
+            'outside_hash': _organization_hash([x for x in rows if x['id'] != row['id']])}}
+
+    async def observe_permission_revoke(self, effect):
+        before = effect.get('permission_before')
+        identity = {k: v for k, v in effect.items() if k not in {'permission_before', 'authorized_replacement'}}
+        if (not isinstance(before, dict) or before.get('version') != 1 or before.get('tenant_id') != self.tenant_id
+                or before.get('effect') != identity or positive_id(before.get('record_id')) is None):
+            return {'status': 'missing_permission_baseline'}
+        rows = await self.permission_directory()
+        if any(row['id'] == before['record_id'] for row in rows):
+            return {'status': 'permission_still_present'}
+        protected_rows = rows
+        replacement = effect.get('authorized_replacement')
+        if replacement is not None:
+            expected = replacement.get('expected') if isinstance(replacement, dict) else None
+            descriptor = describe_effect('POST /v2/permissions', {'body': expected})
+            target = before.get('target') or {}
+            identifier = positive_id(replacement.get('record_id')) if isinstance(replacement, dict) else None
+            matches = [row for row in rows if row['id'] == identifier]
+            if (descriptor is None or identifier is None or identifier == before['record_id'] or len(matches) != 1
+                    or any(expected.get(k) != target.get(k) for k in ('subject_type', 'subject_id', 'resource_id'))
+                    or any(matches[0].get(k) != v for k, v in expected.items() if k != 'expires_at')
+                    or not same_time(matches[0].get('expires_at'), expected.get('expires_at'))):
+                return {'status': 'invalid_permission_replacement'}
+            protected_rows = [row for row in rows if row['id'] != identifier]
+        if _organization_hash(protected_rows) != before['outside_hash']:
+            return {'status': 'unrelated_permissions_changed'}
+        return {'status': 'verified', 'response': {'id': before['record_id'], 'deleted': True},
+                'permission_target': before.get('target')}
+
     async def before(self, effect):
+        if effect['kind'] == 'permission_revoke':
+            return await self.permission_before(effect)
+        if effect['kind'] in RESOURCE_EFFECT_KINDS:
+            return await self.resource_before(effect)
         if effect['kind'] in ORGANIZATION_MUTATION_KINDS:
             return await self.organization_before(effect)
         if effect['kind'] in ROLE_MUTATION_KINDS:
@@ -408,11 +540,90 @@ class MembershipOutcomeVerifier:
             return baseline
         if effect['kind'] not in CREATE_EFFECT_KINDS:
             return {'before': 'not_required'}
-        if effect['kind'] == 'permission_grant':
+        if effect['kind'] in {'permission_grant', 'role_permission_grant'}:
             return {'before': 'present' if await self.grant_records(effect) else 'absent'}
         matches = (await self.members(effect['expected']['username']) if effect['kind'] == 'member'
                    else await self.structure_candidates(effect))
         return {'before': 'absent' if not matches else 'present'}
+
+    async def resources(self, system_code=None):
+        rows = await read_directory(self.client, 'GET /v2/resources', self.auth_token, self.tenant_id,
+            query={'system_code': system_code} if system_code is not None else None)
+        if any(positive_id(row.get('id')) is None or isinstance(row.get('tenant_id'), bool)
+                or row.get('tenant_id') not in {0, self.tenant_id}
+                or not isinstance(row.get('system_code'), str) or not row['system_code'].strip()
+                or system_code is not None and row['system_code'] != system_code for row in rows):
+            raise ValueError('Resource identity and tenant scope could not be verified')
+        return sorted(rows, key=lambda row: int(row['id']))
+
+    async def resource_grants(self, resource_id):
+        rows = await read_directory(self.client, 'GET /v2/permissions', self.auth_token, self.tenant_id,
+            query={'resource_id': resource_id})
+        if any(positive_id(row.get('id')) is None or isinstance(row.get('tenant_id'), bool) or row.get('tenant_id') != self.tenant_id
+                or positive_id(row.get('resource_id')) != resource_id for row in rows):
+            raise ValueError('Resource grant scope could not be verified')
+        # resource_name is a projection of Resource.name, not a grant mutation.
+        return sorted([{key: value for key, value in row.items() if key != 'resource_name'} for row in rows],
+            key=lambda row: int(row['id']))
+
+    async def resource_before(self, effect):
+        rows = await self.resources()
+        creating = effect['kind'] == 'resource'
+        target = None
+        if creating:
+            code = effect['expected']['system_code']
+        else:
+            matches = [row for row in rows if row['id'] == effect['resource_id'] and row['tenant_id'] == self.tenant_id]
+            if len(matches) != 1:
+                raise ValueError('Resource target is not uniquely owned by the authenticated tenant')
+            target = matches[0]; code = target['system_code']
+        matches = await self.resources(code)
+        local = [row for row in matches if row['tenant_id'] == self.tenant_id]
+        if creating and local or not creating and (len(local) != 1 or local[0] != target):
+            raise ValueError('Resource code is already present or ambiguous')
+        grants = [] if creating else await self.resource_grants(effect['resource_id'])
+        return {'before': 'absent' if creating else 'present', 'resource_before': {
+            'version': 1, 'tenant_id': self.tenant_id, 'kind': effect['kind'], 'system_code': code,
+            'resource_id': None if creating else effect['resource_id'],
+            'profile_hash': _organization_hash({key: value for key, value in (target or {}).items() if key not in effect['expected']}),
+            'outside_hash': _organization_hash([row for row in rows if row['system_code'] != code]),
+            'grants_hash': _organization_hash(grants)}}
+
+    async def observe_resource(self, effect, response_id=None):
+        before = effect.get('resource_before')
+        creating = effect['kind'] == 'resource'
+        if (not isinstance(before, dict) or before.get('version') != 1 or before.get('tenant_id') != self.tenant_id
+                or before.get('kind') != effect['kind'] or before.get('resource_id') != effect.get('resource_id')
+                or not isinstance(before.get('system_code'), str)
+                or creating and (effect.get('before') != 'absent' or before['system_code'] != effect['expected']['system_code'])):
+            return {'status': 'missing_resource_baseline'}
+        code = before['system_code']; rows = await self.resources(); matches = await self.resources(code)
+        if _organization_hash([row for row in rows if row['system_code'] != code]) != before['outside_hash']:
+            return {'status': 'unrelated_resource_changed'}
+        local = [row for row in matches if row['tenant_id'] == self.tenant_id]
+        deleting = effect['kind'] == 'resource_delete'
+        if deleting:
+            if local or any(row['id'] == effect['resource_id'] for row in rows):
+                return {'status': 'resource_still_present'}
+            resource_id = effect['resource_id']; row = {'id': resource_id, 'deleted': True}
+        else:
+            if len(local) != 1:
+                return {'status': 'ambiguous' if local else 'missing'}
+            row = local[0]; resource_id = positive_id(row['id'])
+            if ((response_id is not None and resource_id != positive_id(response_id))
+                    or not creating and resource_id != effect['resource_id']
+                    or any(key not in row or row[key] != value for key, value in effect['expected'].items())):
+                return {'status': 'resource_definition_mismatch'}
+            if not creating and _organization_hash({key: value for key, value in row.items() if key not in effect['expected']}) != before['profile_hash']:
+                return {'status': 'resource_preservation_mismatch'}
+        grants = await self.resource_grants(resource_id)
+        if deleting and grants:
+            return {'status': 'remaining_resource_grants'}
+        if _organization_hash(grants) != before['grants_hash']:
+            return {'status': 'resource_grants_changed'}
+        return {'status': 'verified', 'response': row, 'resource_id': resource_id, 'resource_code': code,
+            'resource_state_hash': _organization_hash(row), 'resource_query_hash': _organization_hash(matches),
+            'resource_directory_hash': _organization_hash(rows)}
 
     async def role_before(self, effect):
         role_id = effect.get('role_id', effect.get('target_id'))
@@ -625,6 +836,8 @@ class MembershipOutcomeVerifier:
         return active
 
     async def observe(self, effect, response_id=None):
+        if effect['kind'] in RESOURCE_EFFECT_KINDS:
+            return await self.observe_resource(effect, response_id)
         if effect['kind'] in ROLE_MUTATION_KINDS:
             return await self.observe_role(effect)
         if effect['kind'] in ORGANIZATION_MUTATION_KINDS:
@@ -688,7 +901,9 @@ class MembershipOutcomeVerifier:
                 return {'status': 'mismatch'}
             return {'status': 'verified', 'response': {'org_id': effect['org_id'],
                     'supervisor_role_id': effect['target_id']}}
-        if effect['kind'] == 'permission_grant':
+        if effect['kind'] == 'permission_revoke':
+            return await self.observe_permission_revoke(effect)
+        if effect['kind'] in {'permission_grant', 'role_permission_grant'}:
             return await self.observe_grant(effect, response_id)
         if effect['kind'] in {'organization', 'role'}:
             rows = await self.structure_candidates(effect)
@@ -899,10 +1114,116 @@ def _role_readback_links(steps, checks, tenant_id):
     return links
 
 
+def _resource_readback_links(steps, checks, tenant_id):
+    by_step = {step.step_number: step for step in steps}
+    links = []
+    for read in steps:
+        params = read.request_data or {}; query = params.get('query') or {}
+        if (read.command != 'GET /v2/resources' or read.status != 'success' or params.get('body') or params.get('path')
+                or set(query) - {'system_code', 'page', 'page_size', 'limit'} or positive_id(query.get('page', 1)) != 1
+                or any(str(value) != str(tenant_id) for key, value in (params.get('headers') or {}).items() if key.lower() == 'x-tenant-id')):
+            continue
+        data = read.response_data if isinstance(read.response_data, dict) else {}; rows = data.get('data'); meta = data.get('meta') or {}
+        if (not isinstance(rows, list) or not isinstance(meta, dict) or isinstance(meta.get('total'), bool) or meta.get('total') != len(rows)
+                or any(not isinstance(row, dict) or positive_id(row.get('id')) is None
+                    or isinstance(row.get('tenant_id'), bool) or row.get('tenant_id') not in {0, tenant_id} for row in rows)
+                or len({row['id'] for row in rows}) != len(rows)):
+            continue
+        digest = _organization_hash(sorted(rows, key=lambda row: int(row['id'])))
+        for check in checks:
+            source = by_step.get(check.get('step'))
+            if (check.get('kind') not in RESOURCE_EFFECT_KINDS or check.get('status') != 'verified'
+                    or check.get('tenant_id') != tenant_id or check.get('execution_id') != read.execution_id
+                    or source is None or source.status != 'success' or source.execution_id != read.execution_id
+                    or source.step_number >= read.step_number):
+                continue
+            source_params = dict(source.request_data or {})
+            if source.command.startswith('MCP.'):
+                for key in ('body', 'path', 'query'):
+                    source_params.update(source_params.pop(key, {}) or {})
+            effect = (describe_mcp_effect(source.command, source_params) if source.command.startswith('MCP.')
+                else describe_effect(source.command, source_params))
+            before = (getattr(source, 'effect', None) or {}).get('resource_before') or {}
+            if (not effect or effect['kind'] != check['kind'] or before.get('version') != 1
+                    or before.get('tenant_id') != tenant_id or before.get('kind') != effect['kind']
+                    or before.get('system_code') != check.get('resource_code')
+                    or any((getattr(source, 'effect', None) or {}).get(key) != value for key, value in effect.items())
+                    or positive_id(check.get('resource_id')) is None
+                    or effect['kind'] != 'resource' and effect['resource_id'] != check['resource_id']
+                    or effect['kind'] == 'resource' and (not isinstance(source.response_data, dict)
+                        or positive_id(source.response_data.get('id')) != check['resource_id'])):
+                continue
+            expected_hash = check.get('resource_directory_hash')
+            if 'system_code' in query:
+                if query['system_code'] != check.get('resource_code'):
+                    continue
+                expected_hash = check.get('resource_query_hash')
+            if digest == expected_hash:
+                links.append({'step': read.step_number, 'kind': check['kind'], 'status': 'verified',
+                    'resource_id': check['resource_id'], 'tenant_id': tenant_id, 'execution_id': read.execution_id,
+                    'evidence_steps': [source.step_number]})
+                break
+    return links
+
+
+def _permission_readback_links(steps, checks, tenant_id):
+    links = []
+    by_step = {step.step_number: step for step in steps}
+    for step in steps:
+        if step.command != 'GET /v2/permissions' or step.status != 'success':
+            continue
+        params, response = step.request_data or {}, step.response_data
+        query = params.get('query') or {}
+        if (params.get('body') or params.get('path') or not isinstance(query, dict)
+                or set(query) - {'subject_type', 'subject_id', 'resource_id', 'page', 'page_size'}
+                or query.get('subject_type') not in {'member', 'role'}
+                or positive_id(query.get('subject_id')) is None or positive_id(query.get('resource_id')) is None
+                or any(str(v) != str(tenant_id) for k, v in (params.get('headers') or {}).items() if k.lower() == 'x-tenant-id')
+                or not isinstance(response, dict) or not isinstance(response.get('data'), list)
+                or response.get('meta', {}).get('total') != len(response['data'])):
+            continue
+        target = {k: query[k] if k == 'subject_type' else positive_id(query[k])
+                  for k in ('subject_type', 'subject_id', 'resource_id')}
+        matches = []
+        for check in checks:
+            source = by_step.get(check.get('step'))
+            if (check.get('status') != 'verified' or check.get('tenant_id') != tenant_id
+                    or check.get('execution_id') != step.execution_id or source is None
+                    or source.status != 'success' or source.execution_id != step.execution_id
+                    or source.step_number >= step.step_number):
+                continue
+            effect = describe_effect(source.command, source.request_data or {})
+            if not effect or effect['kind'] != check.get('kind'):
+                continue
+            if effect['kind'] in {'permission_grant', 'role_permission_grant'}:
+                expected = effect['expected']; rows = response['data']
+                if (any(expected.get(k) != v for k, v in target.items()) or check.get('target_id') != target['resource_id']
+                        or len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get('tenant_id') != tenant_id
+                        or positive_id(rows[0].get('id')) is None or not isinstance(source.response_data, dict)
+                        or positive_id(rows[0]['id']) != positive_id(source.response_data.get('id'))
+                        or any(rows[0].get(k) != v for k, v in expected.items() if k != 'expires_at')
+                        or not same_time(rows[0].get('expires_at'), expected.get('expires_at'))):
+                    continue
+            elif effect['kind'] == 'permission_revoke':
+                before = (getattr(source, 'effect', None) or {}).get('permission_before') or {}
+                if (response['data'] or before.get('target') != target or check.get('permission_target') != target
+                        or before.get('tenant_id') != tenant_id or before.get('version') != 1
+                        or before.get('effect') != effect):
+                    continue
+            else:
+                continue
+            matches.append(check)
+        if len(matches) == 1:
+            links.append({'step': step.step_number, 'kind': matches[0]['kind'], 'status': 'verified',
+                'tenant_id': tenant_id, 'execution_id': step.execution_id, 'evidence_steps': [matches[0]['step']]})
+    return links
+
+
 def link_readback_evidence(steps, checks, tenant_id):
     """Bind member and authorization readbacks to fresh verified effects in this execution."""
     by_step = {step.step_number: step for step in steps}
-    links = _organization_readback_links(steps, checks, tenant_id) + _role_readback_links(steps, checks, tenant_id)
+    links = (_organization_readback_links(steps, checks, tenant_id) + _role_readback_links(steps, checks, tenant_id)
+             + _resource_readback_links(steps, checks, tenant_id) + _permission_readback_links(steps, checks, tenant_id))
     for step in steps:
         if step.command == 'GET /v2/members' and step.status == 'success':
             params, response = step.request_data or {}, step.response_data

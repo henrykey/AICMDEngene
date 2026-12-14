@@ -1,3 +1,4 @@
+from copy import copy
 import logging
 import asyncio
 import re
@@ -25,7 +26,7 @@ from src.services.execution_replanning import repair_snapshot, read_only_command
 from src.services.execution_repository import ExecutionRepository, ExecutionRunLost, ExecutionCancelled
 from src.services.task_lifecycle import TaskLifecycle, MEMBERSHIP_CHAT_TIMEOUT_SECONDS
 from src.services.membership_contracts import MembershipToolFailure, membership_failure
-from src.services.membership_outcomes import CREATE_EFFECT_KINDS, ORGANIZATION_MUTATION_KINDS, ROLE_MUTATION_KINDS, MembershipOutcomeVerifier, describe_effect, describe_mcp_effect, evaluate_goal_requirements, link_readback_evidence, positive_id
+from src.services.membership_outcomes import CREATE_EFFECT_KINDS, ORGANIZATION_MUTATION_KINDS, ROLE_MUTATION_KINDS, RESOURCE_EFFECT_KINDS, MembershipOutcomeVerifier, describe_effect, describe_mcp_effect, evaluate_goal_requirements, link_readback_evidence, positive_id
 from src.services.http_client import HTTPClient
 from src.services.membership_client import MembershipClient
 from src.core.config import settings
@@ -891,12 +892,22 @@ class ExecutionEngine:
                     client = HTTPClient(base_url=settings.membership_service_url, membership_url=settings.membership_service_url)
                     try:
                         before = await MembershipOutcomeVerifier(client, tenant_id, auth_token).before(effect)
-                    except Exception:
+                    except Exception as error:
+                        if effect['kind'] in RESOURCE_EFFECT_KINDS and isinstance(error, (httpx.HTTPStatusError, httpx.TransportError, TimeoutError)):
+                            step.dispatched = False
+                            await self.repository.update_step(step.id, run_id=run_id, dispatched=False)
+                            raise
                         before = {'before': 'unavailable'}
                     if effect['kind'] in ORGANIZATION_MUTATION_KINDS and not before.get('organization_before'):
                         raise ValueError('Cannot verify organization and affected members before writing')
                     if effect['kind'] in ROLE_MUTATION_KINDS and not before.get('role_before'):
                         raise ValueError('Cannot verify role and affected members before writing')
+                    if effect['kind'] in RESOURCE_EFFECT_KINDS and not before.get('resource_before'):
+                        step.dispatched = False
+                        await self.repository.update_step(step.id, run_id=run_id, dispatched=False)
+                        raise ValueError('Cannot verify resource target and references before writing')
+                    if effect['kind'] == 'permission_revoke' and not before.get('permission_before'):
+                        raise ValueError('Cannot verify permission revocation target before writing')
                     if effect['kind'] == 'member_delete' and before.get('deletion_before_present') is not True:
                         raise ValueError('Cannot verify deletion target in the authenticated tenant')
                     step.effect = dict(effect, **before, checked_at=datetime.utcnow())
@@ -937,12 +948,22 @@ class ExecutionEngine:
                 if effect is not None:
                     try:
                         before = await MembershipOutcomeVerifier(client, tenant_id, auth_token).before(effect)
-                    except Exception:
+                    except Exception as error:
+                        if effect['kind'] in RESOURCE_EFFECT_KINDS and isinstance(error, (httpx.HTTPStatusError, httpx.TransportError, TimeoutError)):
+                            step.dispatched = False
+                            await self.repository.update_step(step.id, run_id=run_id, dispatched=False)
+                            raise
                         before = {'before': 'unavailable'}
                     if effect['kind'] in ORGANIZATION_MUTATION_KINDS and not before.get('organization_before'):
                         raise ValueError('Cannot verify organization and affected members before writing')
                     if effect['kind'] in ROLE_MUTATION_KINDS and not before.get('role_before'):
                         raise ValueError('Cannot verify role and affected members before writing')
+                    if effect['kind'] in RESOURCE_EFFECT_KINDS and not before.get('resource_before'):
+                        step.dispatched = False
+                        await self.repository.update_step(step.id, run_id=run_id, dispatched=False)
+                        raise ValueError('Cannot verify resource target and references before writing')
+                    if effect['kind'] == 'permission_revoke' and not before.get('permission_before'):
+                        raise ValueError('Cannot verify permission revocation target before writing')
                     if effect['kind'] == 'member_delete' and before.get('deletion_before_present') is not True:
                         raise ValueError('Cannot verify deletion target in the authenticated tenant')
                     step.effect = dict(effect, **before, checked_at=datetime.utcnow())
@@ -1061,6 +1082,10 @@ class ExecutionEngine:
                     effect = dict(effect, organization_before=step.effect.get('organization_before'))
                 if effect['kind'] in ROLE_MUTATION_KINDS:
                     effect = dict(effect, role_before=step.effect.get('role_before'))
+                if effect['kind'] in RESOURCE_EFFECT_KINDS:
+                    effect = dict(effect, resource_before=step.effect.get('resource_before'), before=step.effect.get('before'))
+                if effect['kind'] == 'permission_revoke':
+                    effect = dict(effect, permission_before=step.effect.get('permission_before'))
                 if effect['kind'] == 'member_delete':
                     effect = dict(effect, **{key: step.effect[key] for key in
                         ('deletion_before_present', 'deletion_role_ids', 'deletion_identity_hashes') if key in step.effect})
@@ -1135,6 +1160,12 @@ class ExecutionEngine:
                 if (effect['kind'] in ROLE_MUTATION_KINDS and step.effect
                         and all(step.effect.get(key) == value for key, value in effect.items())):
                     effect = dict(effect, role_before=step.effect.get('role_before'))
+                if (effect['kind'] in RESOURCE_EFFECT_KINDS and step.effect
+                        and all(step.effect.get(key) == value for key, value in effect.items())):
+                    effect = dict(effect, resource_before=step.effect.get('resource_before'), before=step.effect.get('before'))
+                if (effect['kind'] == 'permission_revoke' and step.effect
+                        and all(step.effect.get(key) == value for key, value in effect.items())):
+                    effect = dict(effect, permission_before=step.effect.get('permission_before'))
                 if (effect['kind'] == 'member_delete' and step.effect
                         and all(step.effect.get(key) == value for key, value in effect.items())):
                     effect = dict(effect, **{key: step.effect[key] for key in
@@ -1153,6 +1184,23 @@ class ExecutionEngine:
                         if subsequent and subsequent['kind'] == 'roles' and subsequent['member_id'] == effect['member_id']:
                             effect.pop('activation_roles_hash')
                             break
+                if effect['kind'] == 'permission_revoke' and effect.get('permission_before'):
+                    target = effect['permission_before'].get('target')
+                    replacements = []
+                    for later in steps:
+                        if (later.step_number <= step.step_number or later.execution_id != step.execution_id
+                                or later.status != StepStatus.SUCCESS or not isinstance(later.effect, dict)
+                                or later.effect.get('before') != 'absent' or not isinstance(later.response_data, dict)):
+                            continue
+                        subsequent = self._describe_effect(later.command, later.request_data, later.response_data)
+                        if (not subsequent or subsequent['kind'] not in {'permission_grant', 'role_permission_grant'}
+                                or any(later.effect.get(k) != v for k, v in subsequent.items())
+                                or {k: subsequent['expected'].get(k) for k in ('subject_type', 'subject_id', 'resource_id')} != target
+                                or positive_id(later.response_data.get('id')) is None):
+                            continue
+                        replacements.append({'expected': subsequent['expected'], 'record_id': positive_id(later.response_data['id'])})
+                    if len(replacements) == 1:
+                        effect = dict(effect, authorized_replacement=replacements[0])
                 observed = {}
                 try:
                     observed = await verifier.observe(effect,
@@ -1174,6 +1222,15 @@ class ExecutionEngine:
                         tenant_id=tenant_id, execution_id=step.execution_id, role_state_hash=observed.get('role_state_hash'),
                         member_views=observed.get('member_views', {}), role_members_hash=observed.get('role_members_hash'),
                         outside_roles_hash=observed.get('outside_roles_hash'))
+                if effect['kind'] in RESOURCE_EFFECT_KINDS:
+                    check.update(tenant_id=tenant_id, execution_id=step.execution_id, **{key: observed.get(key) for key in
+                        ('resource_id', 'resource_code', 'resource_state_hash', 'resource_query_hash', 'resource_directory_hash')})
+                if effect['kind'] == 'permission_revoke':
+                    check.update(tenant_id=tenant_id, execution_id=step.execution_id,
+                        permission_target=observed.get('permission_target'))
+                if effect['kind'] == 'role_permission_grant':
+                    check.update(role_id=effect['expected']['subject_id'], target_id=effect['expected']['resource_id'],
+                        tenant_id=tenant_id, execution_id=step.execution_id)
                 if effect['kind'] == 'permission_grant':
                     check.update(member_id=effect['expected']['subject_id'], target_id=effect['expected']['resource_id'],
                         tenant_id=tenant_id, execution_id=step.execution_id)
@@ -1192,17 +1249,43 @@ class ExecutionEngine:
                 if effect['kind'] == 'member_delete' and observed.get('status') == 'verified':
                     check.update(deleted_identity_hashes=observed['deleted_identity_hashes'], deleted_role_ids=observed['deleted_role_ids'])
                 checks.append(check)
-            checks.extend(link_readback_evidence(steps, checks, tenant_id))
             await self.repository.assert_run_owner(steps[0].execution_id, run_id)
             task = await self.db['assistant_tasks'].find_one({'execution_id': steps[0].execution_id,
                 'tenant_id': tenant_id, 'member_id': user_id, 'execution_run_id': run_id,
                 'status': {'$in': ['running', 'cancelling']}}, {'response.goalReview': 1, 'goal_verification_active': 1})
-            goal = evaluate_goal_requirements((task or {}).get('response', {}).get('goalReview'), steps, checks, self._is_read_only_command)
+            verification_steps = list(steps)
+            refreshed = []
+            if task and task.get('goal_verification_active'):
+                for index, step in enumerate(steps):
+                    if (step.status != StepStatus.SUCCESS or step.command not in {'POST /v2/authz/check', 'POST /v2/permissions/check'}
+                            or not self._is_read_only_command(step.command, params=step.request_data)
+                            or any(str(v) != str(tenant_id) for k, v in ((step.request_data or {}).get('headers') or {}).items()
+                                   if k.lower() == 'x-tenant-id')):
+                        continue
+                    await self.repository.assert_run_owner(step.execution_id, run_id)
+                    try:
+                        response = await client.execute(command=step.command, params=step.request_data,
+                            auth_token=auth_token, tenant_id=tenant_id)
+                        if not isinstance(response, dict) or not isinstance(response.get('allowed'), bool):
+                            raise ValueError('Invalid read-only authorization response')
+                    except Exception:
+                        refreshed.append({'step': step.step_number, 'status': 'unavailable'})
+                        checks.append({'step': step.step_number, 'kind': 'authorization_refresh', 'status': 'unavailable',
+                            'tenant_id': tenant_id, 'execution_id': step.execution_id})
+                        continue
+                    await self.repository.assert_run_owner(step.execution_id, run_id)
+                    snapshot = copy(step)
+                    snapshot.response_data = response
+                    verification_steps[index] = snapshot
+                    refreshed.append({'step': step.step_number, 'status': 'refreshed', 'allowed': response['allowed']})
+            checks.extend(link_readback_evidence(verification_steps, checks, tenant_id))
+            goal = evaluate_goal_requirements((task or {}).get('response', {}).get('goalReview'), verification_steps, checks, self._is_read_only_command)
             operation_status = 'verified' if all(check['status'] == 'verified' for check in checks) else 'pending'
             await self.repository.assert_run_owner(steps[0].execution_id, run_id)
             return {'status': 'verified' if operation_status == 'verified' and goal['status'] == 'verified' else 'pending',
                     'operation_status': operation_status, 'goal': goal, 'checks': checks,
-                    'reverification': bool(task and task.get('goal_verification_active')), 'checked_at': datetime.utcnow()}
+                    'reverification': bool(task and task.get('goal_verification_active')),
+                    'refreshed_authorization_checks': refreshed, 'checked_at': datetime.utcnow()}
 
         finally:
             await client.close()

@@ -424,13 +424,15 @@ class TestMembershipMCPServer:
     @patch('src.services.http_client.HTTPClient.execute')
     async def test_create_resource_success(self, mock_execute):
         """Test successful create_resource call."""
-        mock_execute.return_value = {
+        created = {
             "id": 101,
             "system_code": "HOST",
             "name": "HOST_LOGIN",
             "type": "function",
             "access_mode": "whitelist",
         }
+
+        mock_execute.side_effect = [{'data': [], 'meta': {'total': 0}}, created]
 
         result = await self.mcp.execute_tool(
             "create_resource",
