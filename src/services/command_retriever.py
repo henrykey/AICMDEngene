@@ -235,7 +235,7 @@ class CommandRetriever:
         preferred_backend: Optional[str] = None,
         search_queries: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        if preferred_backend not in (None, "docintel"):
+        if preferred_backend not in (None, "auto", "docintel"):
             raise ValueError(f"Unsupported command retrieval backend: {preferred_backend}")
         if not self.docintel_client:
             raise RuntimeError("DocIntel command retrieval is not configured")
