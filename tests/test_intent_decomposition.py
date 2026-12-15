@@ -100,6 +100,7 @@ async def test_intent_draft_rejects_unretrieved_command_and_future_reference():
         'confidence': 1, 'plan': [{'description': 'bad', 'command': 'DELETE /v2/roles/1', 'params': {}}]}))
     with pytest.raises(ValueError):
         await engine._plan_each_intent([({'id': 'role', 'description': '查询角色', 'depends_on': []}, [{'command': 'GET /v2/roles'}])], 7, TaskRequest(goal='查询角色'), None)
+    assert engine._generate_plan_response.await_count == 2
     engine._generate_plan_response.return_value = json.dumps({
         'confidence': 1, 'plan': [{'description': 'bad', 'command': 'GET /v2/roles', 'params': {'id': '$.steps[0].response.id'}}]})
     with pytest.raises(ValueError):
@@ -798,3 +799,90 @@ async def test_next_result_index_counts_unrelated_steps_without_exposing_them():
     assert 'GET /hidden' not in str(messages)
     assert 'GET /member' in str(messages)
     assert 'first result_index is 2' in str(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('empty', [False, True])
+async def test_retry_only_invalid_intent_preserves_dependencies_and_step_numbers(empty):
+    engine = PlanningEngine(None)
+
+    def draft(*commands):
+        return json.dumps({'plan': [{'description': 'step', 'command': cmd, 'params': {}}
+                                    for cmd in commands]})
+
+    engine._generate_plan_response = AsyncMock(side_effect=[
+        draft('GET /a'), draft() if empty else draft('GET /b', 'GET /a'), draft('GET /b')])
+    batches = [({'id': 'a', 'description': 'A', 'depends_on': []}, [{'command': 'GET /a'}]),
+               ({'id': 'b', 'description': 'B', 'depends_on': ['a']}, [{'command': 'GET /b'}])]
+    result = await engine._plan_each_intent(batches, 7, TaskRequest(goal='A and B'), None)
+    assert [(s['step'], s['command']) for s in result['plan']] == [(1, 'GET /a'), (2, 'GET /b')]
+    assert result['intent_spans'] == [{'start': 0, 'end': 1}, {'start': 1, 'end': 2}]
+    calls = engine._generate_plan_response.await_args_list
+    assert len(calls) == 3
+    assert calls[2].kwargs['messages'][:-1] == calls[1].kwargs['messages']
+    assert ('Empty plan' if empty else 'outside') in calls[2].kwargs['messages'][-1]['content']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad', [[[1]], [[1], []], [[1], [3]], [[1], [True]]])
+async def test_each_query_needs_in_scope_contracts(monkeypatch, bad):
+    from src.services.planning_engine import llm_client
+    rows = [{'command': 'GET /a'}, {'command': 'GET /b'}]
+    model = AsyncMock(side_effect=[json.dumps({'query_command_ids': bad, 'command_ids': [1]}),
+                                  '{"query_command_ids":[[1],[1,2]]}'])
+    monkeypatch.setattr(llm_client, 'generate_response', model)
+    skill = {'text': '## 规划阶段指导\n### 候选选择\nselect\n### 逐项选取\nmatch each query'}
+    batch = {'raw_candidates': rows, 'prompt_candidates': rows}
+    result = await PlanningEngine(None)._select_retrieved_commands('A and B', ['A', 'B'], batch, skill, intent=True)
+    assert result == rows
+    assert batch['query_contracts'] == [{'query': 'A', 'commands': ['GET /a']},
+                                        {'query': 'B', 'commands': ['GET /a', 'GET /b']}]
+    assert model.await_count == 2
+    assert 'match each query' in model.await_args.kwargs['messages'][0]['content']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('selection', [[[1], [2]], [[1], []]])
+async def test_query_selection_stops_after_one_retry_without_exceeding_budget(monkeypatch, selection):
+    from src.services.planning_engine import llm_client
+    rows = [{'command': 'GET /a'}, {'command': 'GET /b'}]
+    model = AsyncMock(return_value=json.dumps({'query_command_ids': selection}))
+    monkeypatch.setattr(llm_client, 'generate_response', model)
+    skill = {'text': '## 规划阶段指导\n### 候选选择\nselect\n### 逐项选取\nmatch each query'}
+    with pytest.raises(HTTPException, match='Invalid retrieved command selection'):
+        await PlanningEngine(None)._select_retrieved_commands(
+            'A and B', ['A', 'B'], {'raw_candidates': rows, 'prompt_candidates': rows[:1]}, skill, intent=True)
+    assert model.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_following_intent_is_context_only_not_an_extra_contract(monkeypatch):
+    from types import SimpleNamespace
+    from src.models.models import GoalCoverageReview
+    from src.services.planning_engine import llm_client
+
+    skill = {'text': '## 规划阶段指导\n### 检索问题\nquery\n### 候选选择\nselect\n'
+                     '### 逐项选取\nmatch\n### 步骤安排\nplan'}
+    retrieve = AsyncMock(side_effect=[{'prompt_candidates': [{'command': name}]} for name in ('GET /a', 'GET /b')])
+    engine = PlanningEngine(None, command_retriever=SimpleNamespace(retrieve=retrieve))
+    engine._review_intent_inventory = AsyncMock()
+    engine._decompose_business_intents = AsyncMock(return_value=[
+        {'id': 'a', 'description': 'Read A', 'depends_on': []},
+        {'id': 'b', 'description': 'Read B', 'depends_on': ['a']}])
+    monkeypatch.setattr(llm_client, 'generate_response', AsyncMock(return_value='{"query_command_ids":[[1]]}'))
+    engine._generate_plan_response = AsyncMock(side_effect=[
+        '{"queries":["A"]}', '{"queries":["B"]}',
+        '{"plan":[{"description":"A","command":"GET /a"}]}',
+        '{"plan":[{"description":"B","command":"GET /b"}]}'])
+    engine._review_intent_slices = AsyncMock(return_value=GoalCoverageReview(
+        covered=True, requirements=[{'requirement': 'read', 'steps': [1, 2]}]))
+    result = await engine._plan_task(TaskRequest(goal='read A then B', context={'includeSystemState': False}),
+                                     1, '1', 'fixture', skill=skill)
+    assert result.type == 'plan_ready'
+    calls = engine._generate_plan_response.await_args_list
+    query = json.loads(calls[0].args[0][-1]['content'])
+    proposal = json.loads(next(m['content'] for m in calls[2].kwargs['messages'] if m['role'] == 'user'))
+    assert query['reserved_for_next'] == proposal['reserved_for_next'] == 'Read B'
+    assert proposal['query_contracts'] == [{'query': 'A', 'commands': ['GET /a']}]
+    assert proposal['commands'] == [{'command': 'GET /a'}]
+    assert retrieve.await_args_list[0].kwargs['search_queries'] == ['A']

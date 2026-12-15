@@ -1171,12 +1171,16 @@ class PlanningEngine:
                         intents[intent_index]['description'] = intent_goal
                     detail.pop('batch')
                     roster = None
+                boundary = {}
+                if (intents and intent_index + 1 < len(intents) and '逐项选取' in _skill_sections(skill)[1]
+                        and intents[intent_index]['id'] in intents[intent_index + 1]['depends_on']):
+                    boundary['reserved_for_next'] = intents[intent_index + 1]['description']
                 required = required_contracts(roster) if roster else []
                 if required:
                     search_queries = [name for name in required if name not in combined_raw]
                 else:
                     search_queries = await self._command_search_queries(
-                        intent_goal, None if intents else request.conversation_history, skill)
+                        intent_goal, None if intents else request.conversation_history, skill, **boundary)
                 try:
                     batch = await self.command_retriever.retrieve(
                         goal=intent_goal,
@@ -1208,7 +1212,10 @@ class PlanningEngine:
                 if not batch_commands:
                     raise RuntimeError("Unable to plan because DocIntel returned no command candidates for an intent")
                 if intents:
-                    intent_batches.append((intents[intent_index], batch_commands))
+                    intent = intents[intent_index]
+                    if batch.get('query_contracts'):
+                        intent = dict(intent, query_contracts=batch['query_contracts'], **boundary)
+                    intent_batches.append((intent, batch_commands))
                 for row in batch.get('prompt_candidates') or []:
                     combined_prompt[row['command']] = row
                 for row in batch_commands:
@@ -1432,7 +1439,8 @@ class PlanningEngine:
         raw = retrieval.get('raw_candidates') or selected
         # A count limit does not bound the size of full command contracts.
         # Rerank every multi-candidate set before expanding its selected schemas.
-        if len(raw) <= 1:
+        per_query = intent and bool(queries) and '逐项选取' in _skill_sections(skill)[1]
+        if not raw or (len(raw) == 1 and not per_query):
             return selected
         inventory = {row['command']: row for row in raw}
         catalog = {'numbered_catalog': [
@@ -1448,14 +1456,17 @@ class PlanningEngine:
             'This is retrieval reranking, not an execution plan or permission grant. Copy command identifiers exactly. '
             'Include required creation or reuse, relationship changes, lookups and authoritative final verification. '
             'Do not invent missing APIs, select unrelated writes or replace missing capability with a user-data question. '
-            'Return JSON with command_ids: a unique, nonempty array of 1-based integer row IDs from numbered_catalog, '
-            'with at most the supplied limit. Select row IDs rather than copying or modifying HTTP paths.')},
+            'Use 1-based integer row IDs from numbered_catalog within the supplied distinct ID limit. '
+            + (f'Return JSON with query_command_ids: {len(queries)} arrays of row IDs, one per business_queries entry in order.'
+               if per_query else 'Return JSON with command_ids: a unique, nonempty array of row IDs.'))},
             {'role': 'user', 'content': json.dumps({'original_goal': goal, 'business_queries': queries,
                 'limit': len(selected), **catalog}, ensure_ascii=False, separators=(',', ':'))}]
         if intent:
             messages[0]['content'] += (
                 ' Select only contracts for the current intention. Search queries are hints, not additional goals. '
                 'Do not include unrelated writes. The limit is a ceiling.')
+            if per_query:
+                messages[0]['content'] = _guide(skill, '逐项选取', messages[0]['content'])
             messages[0]['content'] = _guide(skill, '候选选择', messages[0]['content'])
         else:
             self._add_skill_guidance(messages, skill)
@@ -1474,6 +1485,13 @@ class PlanningEngine:
                 reason = 'invalid_json_format'
             if reason is None:
                 names = data.get('commands') if isinstance(data, dict) else None
+                if per_query:
+                    groups = data.get('query_command_ids') if isinstance(data, dict) else None
+                    if (isinstance(groups, list) and len(groups) == len(queries)
+                            and all(isinstance(group, list) and group for group in groups)):
+                        data = {'command_ids': [i for group in groups for i in group]}
+                    else:
+                        data = {'command_ids': None}
                 if isinstance(data, dict) and 'command_ids' in data:
                     ids = data['command_ids']
                     if (isinstance(ids, list) and all(type(identifier) is int
@@ -1512,6 +1530,10 @@ class PlanningEngine:
                             names.append(name)
             if reason is None:
                 result = [inventory[name] for name in names]
+                if per_query:
+                    retrieval['query_contracts'] = [
+                        {'query': query, 'commands': [catalog_names[i - 1] for i in group]}
+                        for query, group in zip(queries, groups)]
                 retrieval.setdefault('diagnostics', {}).update(prompt_candidate_count=len(result),
                     semantic_selection_applied=True, top_commands=names[:5])
                 return result
@@ -1520,6 +1542,11 @@ class PlanningEngine:
                 from fastapi import HTTPException
                 raise HTTPException(502, 'Invalid retrieved command selection')
             logger.warning('Command selection rejected; retrying once reason=%s', reason)
+            if per_query:
+                messages = messages + [{'role': 'system', 'content':
+                    f'{reason}. Retry query_command_ids with {len(queries)} nonempty arrays, '
+                    f'IDs 1..{len(inventory)}, at most {len(selected)} distinct IDs.'}]
+                continue
             messages = messages + [{'role': 'system', 'content': (
                 'The previous retrieval selection failed local validation: ' + reason + '. '
                 'Retry this selection once. Return only a JSON object with commands: a unique array of '
@@ -2127,6 +2154,7 @@ class PlanningEngine:
                 '"risk_assessment":{"level":"normal|high|critical","message":"..."}}. '
                 'If asking a question, return an empty plan.')},
             {'role': 'user', 'content': json.dumps({'intention': intent_goal, 'global_constraints': intent.get('global_constraints', []),
+                **{k: intent[k] for k in ('query_contracts', 'reserved_for_next') if k in intent},
                 'source_details': intent.get('source_details'), 'tenant_id': tenant_id, 'commands': commands}, ensure_ascii=False, separators=(',', ':'))},
         ]
         messages.append({'role': 'system', 'content': (
@@ -2141,12 +2169,27 @@ class PlanningEngine:
             'Earlier dependency steps: ' + json.dumps(prior, ensure_ascii=False, separators=(',', ':')))})
         messages[0]['content'] = _guide(skill, '步骤安排', messages[0]['content'])
         self._add_skill_guidance(messages, skill)
-        raw = await self._generate_plan_response(messages=messages, temperature=0.0,
-            response_format={'type': 'json_object'})
-        data = self._parse_plan_json(raw)
-        if not isinstance(data, dict):
-            raise ValueError('Invalid intent plan')
-        return data
+        allowed = {contract['command'] for contract in commands}
+        for attempt in range(2):
+            raw = await self._generate_plan_response(messages=messages, temperature=0.0,
+                response_format={'type': 'json_object'})
+            data = self._parse_plan_json(raw)
+            if not isinstance(data, dict):
+                raise ValueError('Invalid intent plan')
+            draft = data.get('plan')
+            if data.get('question') or not isinstance(draft, list):
+                return data
+            invalid = [first_index + i for i, row in enumerate(draft, 1)
+                       if isinstance(row, dict) and (not isinstance(row.get('command'), str)
+                                                    or row['command'] not in allowed)]
+            if draft and not invalid:
+                return data
+            if attempt:
+                return data  # The caller rejects an empty or out-of-scope draft.
+            issue = f'Steps {invalid}: command outside current commands' if invalid else 'Empty plan'
+            messages = messages + [{'role': 'system', 'content':
+                f'{issue}. Retry this intention only. '
+                f'Allowed commands: {json.dumps(sorted(allowed))}.'}]
 
     async def _revise_roster_intents(self, request, skill):
         """Reapply corrections to the original inventory without changing unrelated groups."""
@@ -2590,7 +2633,7 @@ class PlanningEngine:
                 intent['global_constraints'] = list(constraints)
         return intents
 
-    async def _command_search_queries(self, goal, conversation_history=None, skill=None):
+    async def _command_search_queries(self, goal, conversation_history=None, skill=None, *, reserved_for_next=None):
         clarifications = []
         for turn in conversation_history or []:
             role = turn.get('role') if isinstance(turn, dict) else turn.role
@@ -2599,7 +2642,8 @@ class PlanningEngine:
                 clarifications.append(content)
         messages = [{'role': 'system', 'content': _guide(skill, '检索问题',
             '生成命令检索问题。仅返回 JSON {"queries":["..."]}，1 至 8 个非空字符串，每个最多 4000 字符。')},
-            {'role': 'user', 'content': json.dumps({'original_goal': goal, 'user_clarifications': clarifications}, ensure_ascii=False)}]
+            {'role': 'user', 'content': json.dumps({'original_goal': goal, 'user_clarifications': clarifications,
+                **({'reserved_for_next': reserved_for_next} if reserved_for_next else {})}, ensure_ascii=False)}]
         if not _skill_sections(skill)[1]:
             self._add_skill_guidance(messages, skill)
         raw = await self._generate_plan_response(messages, temperature=0.0,
