@@ -159,3 +159,114 @@ async def test_unverified_root_cannot_be_dropped():
     engine = planner(dict(TABLES, tables=['组织设置']), wrong, wrong)
     with pytest.raises(IntentCoverageError):
         await engine._decompose_business_intents(request, inventory_skill('原文边界'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', [
+    'The Quality Lead heads Quality.', 'The Quality Lead supervises Quality.',
+    'Quality Lead dirige Quality.', 'Quality 由 Quality Lead 负责。'])
+async def test_position_semantics_are_checked_independently_of_verb(text):
+    engine = planner(dict(TABLES, tables=['岗位设置']),
+                     {'rows': [['Quality Lead', 'Quality', '主管']], 'passages': [1]},
+                     {'checks': [[1, 'Quality', '主管', [1]]]})
+    items = await engine._decompose_business_intents(TaskRequest(goal=text), inventory_skill('岗位核对'))
+    assert items[0]['source_details']['batch']['rows'] == [['Quality Lead', 'Quality', '主管']]
+    messages = engine._generate_plan_response.await_args.kwargs['messages']
+    assert '岗位核对指导' in messages[0]['content']
+    assert '主管' not in messages[1]['content']
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_leadership_never_reaches_planning():
+    proposal = {'rows': [['Quality Lead', 'Quality', '主管']], 'passages': [1]}
+    review = {'checks': [[1, 'Quality', '非主管', [1]]]}
+    engine = planner(dict(TABLES, tables=['岗位设置']), proposal, review, proposal, review)
+    with pytest.raises(IntentClarification):
+        await engine._decompose_business_intents(TaskRequest(goal='Quality Lead is not the supervisor of Quality.'),
+                                                inventory_skill('岗位核对'))
+
+
+@pytest.mark.asyncio
+async def test_reply_preserves_changes_and_checks_identity_against_source():
+    reply = 'HQ has ID 730.\nAlex Kim, alex, alex@example.invalid\nMove Alex Kim to Operations.'
+    data = {'orgs': [[1, 'HQ', '730']], 'members': [[2, 'Alex Kim', 'alex', 'alex@example.invalid']], 'owners': []}
+    skill = inventory_skill('补充资料')
+    question = '请补充“HQ”对应的唯一组织编号、新成员的用户名和邮箱（按姓名对应）。'
+    fields, changes = await planner(data)._roster_values(question, reply, skill)
+    assert fields == ({'HQ': '730'}, {'Alex Kim': ['alex', 'alex@example.invalid']}, {})
+    assert changes == 'Move Alex Kim to Operations.'
+    bad = dict(data, members=[[2, 'Alex Kim', 'other', 'alex@example.invalid']])
+    with pytest.raises(IntentCoverageError):
+        await planner(bad, bad)._roster_values(question, reply, skill)
+
+
+@pytest.mark.asyncio
+async def test_reply_uses_only_verified_root_aliases():
+    from src.services.membership_batch_planning import fill_roster_reply
+    question = '请补充“group”对应的唯一组织编号。'
+    data = {'orgs': [[1, 'Northwind', '910']], 'owners': [], 'members': []}
+    reply, _ = await planner(data)._roster_values(question, 'Northwind is number 910.', inventory_skill('补充资料'))
+    items = [{'root_aliases': {'Northwind': 'group'}, 'source_details': {
+        'batch': {'action': '组织设置', 'rows': [['Accounts', 'group', '部门']]}}}]
+    with pytest.raises(MissingBatchInput):
+        fill_roster_reply(items, question, ({'Wrong': '910'}, {}, {}))
+    fill_roster_reply(items, question, reply)
+    assert items[0]['source_details']['batch']['rows'][0][1] == '910'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind,ok', [('resource_id', True), ('system_code', False), ('unknown', False)])
+async def test_numeric_identifier_requires_matching_meaning(kind, ok):
+    from src.models.models import PlanStep
+    engine = planner({'kind': kind, 'passage': 1})
+    step = PlanStep(step=1, command='GET /v2/permissions/{id}', description='read', params={'path': {'id': 912}})
+    intent = {'source_details': {'facts': [{'source': 'Consulte los permisos del recurso 912.'}]}}
+    question = await engine._check_resource_identity(step, intent, [], inventory_skill('编号核对'))
+    assert (question is None) == ok
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_position_owner_remains_missing_until_answered():
+    request = TaskRequest(goal='Ana belongs to Sales and serves as Auditor.')
+    engine = planner(dict(TABLES, tables=['岗位设置']),
+                     {'rows': [['Auditor', 'Sales', '未说明']], 'passages': [1]},
+                     {'checks': [[1, '', '未说明', []]]})
+    items = await engine._decompose_business_intents(request, inventory_skill('岗位核对'))
+    assert items[0]['source_details']['batch']['rows'] == [['Auditor', '', '未说明']]
+
+
+@pytest.mark.asyncio
+async def test_title_recovery_cannot_merge_or_invent_positions():
+    skill = inventory_skill('岗位指代')
+    skill['text'] += '### 岗位类别后缀\n[" position"]\n'
+    original = {1: 'Finance needs an Analyst.'}
+    rows = [['Analyst position', 'Finance', '未说明']]
+    assert planner()._original_titles(rows, original, skill) == {'Analyst position': 'Analyst'}
+    with pytest.raises(IntentClarification):
+        planner()._original_titles(rows + [['Analyst', 'Finance', '未说明']], original, skill)
+    with pytest.raises(IntentClarification):
+        await planner({'matches': []})._resolve_vacancies({'Analyst': 1}, ['Analyst position'], original, skill)
+    found = await planner({'matches': [['Analyst', 'Analyst position']]})._resolve_vacancies(
+        {'Analyst': 1}, ['Analyst position'], original, skill)
+    assert found == {'Analyst position': 1}
+
+
+@pytest.mark.asyncio
+async def test_two_matching_predictions_do_not_override_person_only_evidence():
+    skill = inventory_skill('岗位核对', '岗位所属依据')
+    request = TaskRequest(goal='Kim leads QA and also works as a Designer.')
+    engine = planner(dict(TABLES, tables=['岗位设置']),
+                     {'rows': [['Designer', 'QA', '未说明']], 'passages': [1]},
+                     {'checks': [[1, 'QA', '未说明', [1]]]},
+                     {'basis': [[1, 'person', '']]})
+    items = await engine._decompose_business_intents(request, skill)
+    assert items[0]['source_details']['batch']['rows'] == [['Designer', '', '未说明']]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text,expected', [('HQ needs an Analyst.', 'HQ'), ('An Analyst is needed.', '')])
+async def test_unit_evidence_with_omitted_label_requires_literal_owner(text, expected):
+    rows = [['Analyst', 'HQ', '未说明']]
+    engine = planner({'basis': [[1, 'unit', '']]})
+    await engine._check_owner_evidence(rows, {1: text}, {1: {1}}, inventory_skill('岗位所属依据'))
+    assert rows[0][1] == expected

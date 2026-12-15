@@ -1083,7 +1083,10 @@ class PlanningEngine:
         # 1. Load Knowledge (Commands)
         command_set_names = request.context.command_set_names if request.context else None
         requested_mode = request.context.planning_mode if request.context else None
-        resolved_mode = self.task_mode_selector.resolve_mode(request.goal, requested_mode)
+        # A word in the source must not restrict the inventory to MCP.
+        stages = _skill_sections(skill)[1] if skill else {}
+        mode_goal = '' if '岗位核对' in stages else request.goal
+        resolved_mode = self.task_mode_selector.resolve_mode(mode_goal, requested_mode)
         retrieval_diagnostics = {
             "requested_mode": requested_mode or "auto",
             "resolved_mode": resolved_mode,
@@ -1116,7 +1119,10 @@ class PlanningEngine:
             try:
                 if (skill and len(history) == 2 and history[0].role == 'assistant' and history[1].role == 'user'
                         and not source_types and uses_system):
-                    reply, changes = split_roster_reply(history[0].content, history[1].content)
+                    if '补充资料' in stages and history[0].content.startswith('请补充'):
+                        reply, changes = await self._roster_values(history[0].content, history[1].content, skill)
+                    else:
+                        reply, changes = split_roster_reply(history[0].content, history[1].content)
                     if reply:
                         history = [ConversationMessage(role='user', content=changes)] if changes else []
                 if history != list(request.conversation_history or []):
@@ -1951,6 +1957,46 @@ class PlanningEngine:
             raise ValueError('Intent coverage does not cover all steps')
         return GoalCoverageReview(covered=True, requirements=requirements)
 
+    async def _check_resource_identity(self, step, intent, earlier, skill):
+        if '编号核对' not in _skill_sections(skill)[1]:
+            return self._resource_identity_question(step, intent, earlier)
+        params = step.params
+        expected = 'system_code'
+        if step.command == 'GET /v2/permissions/{id}':
+            expected = 'resource_id'
+            value = params.get('path', {}).get('id')
+            if not str(value).isdecimal():
+                return self._resource_identity_question(step, intent, earlier)
+        elif step.command == 'GET /api/v1/resources/{systemCode}':
+            value = params.get('path', {}).get('systemCode')
+        elif step.command == 'GET /v2/resources':
+            value = params.get('query', {}).get('system_code')
+        elif step.command == 'MCP.membership.lookup_resource':
+            value = params.get('system_code') or params.get('query')
+        else:
+            return None
+        if not str(value).isdecimal():
+            return None
+        sources = {i: fact['source'] for i, fact in enumerate(intent['source_details']['facts'], 1)}
+        matches = {i for i, text in sources.items() if str(value) in re.findall(r'\d+', text)}
+        if matches:
+            messages = [{'role': 'system', 'content': _guide(skill, '编号核对',
+                'JSON {"kind":"resource_id|system_code|unknown","passage":原句序号}。')},
+                {'role': 'user', 'content': json.dumps({'value': value, 'sources': sources}, ensure_ascii=False)}]
+
+            def parse(data):
+                if data.get('kind') not in ('resource_id', 'system_code', 'unknown'):
+                    raise IntentFormatError('kind')
+                if data['kind'] == 'unknown':
+                    return False
+                if _ordinal(data.get('passage'), len(sources), 'passage') not in matches:
+                    raise IntentFormatError('passage')
+                return data['kind'] == expected
+
+            if await self._checked_intent_response(messages, '编号核对', parse):
+                return None
+        return '请确认所提供的数字是资源编号还是系统代码。'
+
     @staticmethod
     def _resource_identity_question(step, intent, earlier):
         """The directory accepts a system code or search term, not a resource record ID."""
@@ -2025,7 +2071,7 @@ class PlanningEngine:
                 if not isinstance(row, dict) or row.get('command') not in allowed:
                     raise ValueError('Intent selected a command outside its retrieved contracts')
                 step = PlanStep(**dict(row, step=len(steps) + 1))
-                question = self._resource_identity_question(step, intent, steps)
+                question = await self._check_resource_identity(step, intent, steps, skill)
                 if question:
                     return {'question': question, 'plan': [], 'confidence': 0.0}
                 self._validate_intent_parameters(step, next(contract for contract in commands if contract['command'] == step.command))
@@ -2119,6 +2165,170 @@ class PlanningEngine:
             return await self._decompose_business_intents(request, skill)
         return revised
 
+    async def _roster_values(self, question, text, skill):
+        # Preserve unconsumed records verbatim for the next inventory, including corrections.
+        lines = [s.strip() for s in re.split(r'[。；;\n]+', text) if s.strip()]
+        records = dict(enumerate(lines, 1))
+        messages = [{'role': 'system', 'content': _guide(skill, '补充资料',
+            'JSON {"orgs":[[序号,组织名,编号]],"members":[[序号,姓名,用户名,邮箱]],"owners":[[序号,岗位名,组织名]]}。')},
+            {'role': 'user', 'content': json.dumps({'records': records}, ensure_ascii=False)}]
+
+        def parse(data):
+            orgs, members, owners, used = {}, {}, {}, set()
+            for key, target, width in [('orgs', orgs, 3), ('members', members, 4), ('owners', owners, 3)]:
+                if not isinstance(data.get(key), list):
+                    raise IntentFormatError(key)
+                for row in data[key]:
+                    if (not isinstance(row, list) or len(row) != width or any(
+                            not isinstance(x, str) or not x or x != x.strip() for x in row[1:])):
+                        raise IntentFormatError(key)
+                    n = _ordinal(row[0], len(records), key)
+                    name, value = row[1:3]
+                    if n in used or name in target:
+                        raise IntentFormatError(key)
+                    if key == 'members':
+                        fields = [v.strip() for v in re.split(r'[,，\t]', records[n])]
+                        fields[0] = re.split(r'[:：]', fields[0])[-1].strip()
+                        if fields != row[1:] or not re.fullmatch(r'[^\s@]+@[^\s@]+', row[3]):
+                            raise IntentFormatError(key)
+                        target[name] = row[2:]
+                    else:
+                        if (key == 'owners' and name not in question) or name not in records[n] or value not in records[n]:
+                            raise IntentFormatError(key)
+                        if key == 'orgs' and (not re.fullmatch('[1-9][0-9]*', value)
+                                or re.findall('[0-9]+', records[n].replace(name, '', 1)) != [value]):
+                            raise IntentFormatError(key)
+                        target[name] = value
+                    used.add(n)
+            if not used:
+                return None, text
+            return (orgs, members, owners), '\n'.join(v for n, v in records.items() if n not in used)
+
+        return await self._checked_intent_response(messages, '补充资料', parse)
+
+    async def _resolve_vacancies(self, vacancies, titles, sources, skill):
+        missing = set(vacancies).difference(titles)
+        if not missing or not titles or '岗位指代' not in _skill_sections(skill)[1]:
+            return vacancies
+        messages = [{'role': 'system', 'content': _guide(skill, '岗位指代',
+            'JSON {"matches":[[空缺称呼,清单中的名称]]}。')},
+            {'role': 'user', 'content': json.dumps({'vacancies': sorted(missing), 'titles': titles,
+                                                     'sources': sources}, ensure_ascii=False)}]
+
+        def parse(data):
+            result = {k: v for k, v in vacancies.items() if k in titles}
+            if not isinstance(data.get('matches'), list):
+                raise IntentFormatError('matches')
+            seen = set()
+            for row in data['matches']:
+                if (not isinstance(row, list) or len(row) != 2 or not all(isinstance(x, str) for x in row)
+                        or row[0] not in missing or row[0] in seen or row[1] not in titles or row[1] in result):
+                    raise IntentFormatError('matches.row')
+                result[row[1]] = vacancies[row[0]]
+                seen.add(row[0])
+            if seen != missing:
+                raise IntentClarification('请确认空缺岗位对应的完整岗位名称。')
+            return result
+
+        return await self._checked_intent_response(messages, '岗位指代', parse)
+
+    @staticmethod
+    def _original_titles(rows, sources, skill):
+        """Only undo an added category suffix when the original spelling is attested."""
+        try:
+            suffixes = json.loads(_skill_sections(skill)[1].get('岗位类别后缀', '[]'))
+        except ValueError:
+            raise IntentFormatError('suffixes') from None
+        if not isinstance(suffixes, list) or any(not isinstance(x, str) or not x.strip() for x in suffixes):
+            raise IntentFormatError('suffixes')
+        changes = {}
+        for title, _, _ in rows:
+            if any(title in text for text in sources.values()):
+                continue
+            candidates = {title.removesuffix(s) for s in suffixes if title.endswith(s) and title != s}
+            matches = [name for name in candidates if any(name in text for text in sources.values())]
+            if len(matches) == 1:
+                changes[title] = matches[0]
+        if len({changes.get(r[0], r[0]) for r in rows}) != len(rows):
+            raise IntentClarification('岗位原名无法唯一对应，请确认。')
+        return changes
+
+    async def _check_owner_evidence(self, rows, sources, references, skill):
+        # Check the subject of the cited statement without suggesting an owner.
+        pending = {i: title for i, (title, owner, status) in enumerate(rows, 1)
+                   if owner and owner not in title and status != '主管'}
+        if not pending or '岗位所属依据' not in _skill_sections(skill)[1]:
+            return
+        refs = sorted({n for i in pending for n in references[i]})
+        messages = [{'role': 'system', 'content': _guide(skill, '岗位所属依据',
+            'JSON {"basis":[[岗位序号,"unit|person|unknown",组织名]]}。')},
+            {'role': 'user', 'content': json.dumps({'positions': pending,
+                'sources': {n: sources[n] for n in refs}}, ensure_ascii=False)}]
+
+        def parse(data):
+            basis = data.get('basis')
+            if not isinstance(basis, list) or len(basis) != len(pending):
+                raise IntentFormatError('basis')
+            seen, unsupported = set(), set()
+            for item in basis:
+                if (not isinstance(item, list) or len(item) != 3 or item[1] not in ('unit', 'person', 'unknown')
+                        or not isinstance(item[2], str)):
+                    raise IntentFormatError('basis.row')
+                i = _ordinal(item[0], len(rows), 'basis.index')
+                if i not in pending or i in seen:
+                    raise IntentFormatError('basis.index')
+                seen.add(i)
+                # Both prior readings already identified the same owner. A basis
+                # classification alone can confirm it only with a literal citation.
+                owner = rows[i - 1][1]
+                supported = (item[2] == owner if item[2] else
+                             any(owner in sources[n] for n in references[i]))
+                if item[1] != 'unit' or not supported:
+                    unsupported.add(i)
+            return unsupported
+
+        for i in await self._checked_intent_response(messages, '岗位所属依据', parse):
+            rows[i - 1][1] = ''
+
+    async def _check_position_facts(self, rows, sources, skill, organizations):
+        # The second reading sees titles and original text, never the proposed relationships.
+        messages = [{'role': 'system', 'content': _guide(skill, '岗位核对',
+            'JSON {"checks":[[岗位序号,所属组织,"主管|非主管|未说明",[原句序号]]]}。')},
+            {'role': 'user', 'content': json.dumps({'positions': dict(enumerate((r[0] for r in rows), 1)),
+                                                    'organizations': organizations, 'sources': sources}, ensure_ascii=False)}]
+
+        def parse(data):
+            checks = data.get('checks')
+            if not isinstance(checks, list) or len(checks) != len(rows):
+                raise IntentFormatError('checks')
+            references, unresolved = {}, set()
+            for row in checks:
+                if (not isinstance(row, list) or len(row) != 4 or not isinstance(row[1], str)
+                        or row[2] not in ('主管', '非主管', '未说明') or not isinstance(row[3], list)):
+                    raise IntentFormatError('checks.row')
+                index = _ordinal(row[0], len(rows), 'checks.index')
+                if index in references:
+                    raise IntentFormatError('checks.duplicate')
+                refs = {_ordinal(n, len(sources), 'checks.source') for n in row[3]}
+                title, owner, status = rows[index - 1]
+                if not refs and row[1:3] == ['', '未说明']:
+                    # A literal mention establishes only the title, never its owner.
+                    refs = {i for i, text in sources.items() if title in text}
+                if not refs:
+                    raise IntentFormatError('checks.source')
+                if status != row[2] or (owner and row[1] and owner != row[1]):
+                    raise FactDispute('conflicts', {})
+                if not owner or not row[1]:
+                    unresolved.add(index - 1)
+                references[index] = refs
+            for index in unresolved:
+                rows[index][1] = ''
+            return references
+
+        references = await self._checked_intent_response(messages, '岗位核对', parse)
+        await self._check_owner_evidence(rows, sources, references, skill)
+        return set().union(*references.values())
+
     async def _source_boundaries(self, sources, skill):
         messages = [{'role': 'system', 'content': _guide(skill, '原文边界',
             '只返回 JSON {"roots":[["机构原名","引用名",原句序号]],"vacancies":[["岗位名",原句序号]]}。')},
@@ -2136,11 +2346,17 @@ class PlanningEngine:
                     index = _ordinal(row[-1], len(sources), key)
                     name = row[0]
                     if name not in sources[index]:
-                        raise IntentFormatError(key)
+                        # A root may be named in one sentence and referenced by alias in another.
+                        matches = [n for n, text in sources.items() if name in text]
+                        if key != 'roots' or len(matches) != 1 or row[1] not in sources[index]:
+                            raise IntentFormatError(key)
                     if key == 'roots':
                         alias = row[1]
-                        if alias not in (name, '公司') and not any(alias in text for text in sources.values()):
-                            raise IntentFormatError(key)
+                        if not any(alias in text for text in sources.values()):
+                            if '岗位核对' not in _skill_sections(skill)[1] and alias != '公司':
+                                raise IntentFormatError(key)
+                            if '岗位核对' in _skill_sections(skill)[1]:
+                                alias = name
                         if (name in roots and roots[name] != alias) or (name not in roots and alias in roots.values()):
                             raise IntentClarification('请确认各根机构的名称及其对应关系。')
                         roots[name] = alias
@@ -2208,18 +2424,35 @@ class PlanningEngine:
             roots, vacancies = await self._source_boundaries(sources, skill)
             if vacancies:
                 selected.add('任职')
-        ids = {}
+        exact = '岗位核对' in _skill_sections(skill)[1]
+        ids, titles, aliases = {}, [], {}
+        organizations = list(dict.fromkeys(roots.values()))
         for action, (module, parents, columns) in ROSTER_TYPES.items():
             if action not in selected:
                 continue
-            batch, facts = await self._inventory_table(action, columns, sources, evidence, skill, repair, roots, vacancies)
+            batch, facts = await self._inventory_table(
+                action, columns, sources, evidence, skill, repair, roots, vacancies, titles, exact, organizations, aliases)
+            if exact and action == '组织设置':
+                organizations = list(dict.fromkeys(organizations + [name for row in batch['rows'] for name in row[:2]]))
+            if exact and action == '岗位设置':
+                titles = [r[0] for r in batch['rows']]
+                vacancies = await self._resolve_vacancies(vacancies, titles, sources, skill)
             ids[action] = f'i{len(items)+1}'
-            items.append(dict(id=ids[action], module=module, description=action,
+            items.append(dict(id=ids[action], module=module, description=action, exact_titles=exact,
                               depends_on=[ids[k] for k in parents if k in ids],
                               source_details={'facts': facts, 'missing': [], 'batch': batch}))
+        if exact and roots and items:
+            # Use one stable object name in both the clarification and the plan.
+            aliases = {alias: name for name, alias in roots.items()}
+            for item in items:
+                batch = item['source_details']['batch']
+                if batch['action'] in ('组织设置', '岗位设置', '主要归属', '附加归属'):
+                    for row in batch['rows']:
+                        row[1] = aliases.get(row[1], row[1])
+            items[0]['root_aliases'] = aliases
         return items
 
-    async def _inventory_table(self, action, columns, sources, evidence, skill, repair, roots, vacancies):
+    async def _inventory_table(self, action, columns, sources, evidence, skill, repair, roots, vacancies, titles, exact, organizations, aliases):
         def extract(data):
             batch = self._read_batch({'batch': {'action': action, 'rows': data.get('rows')}})
             if action == '组织设置' and roots and isinstance(batch['rows'], list):
@@ -2237,13 +2470,18 @@ class PlanningEngine:
             if not valid_batch_shape(batch):
                 raise IntentFormatError('rows')
             facts, _ = _source_selection({'consistent': True, 'passages': data.get('passages'), 'missing': []}, evidence)
+            if action == '任职' and aliases:
+                for row in batch['rows']:
+                    row[1] = aliases.get(row[1], row[1])
             if action == '任职' and '原文边界' in _skill_sections(skill)[1]:
-                vacant = {name.removesuffix('岗位'): name for name in vacancies}
+                def position_key(name):
+                    return name if exact else name.removesuffix('岗位')
+                vacant = {position_key(name): name for name in vacancies}
                 for person, title in batch['rows']:
-                    key = title.removesuffix('岗位')
+                    key = position_key(title)
                     if (not person) != (key in vacant):
                         raise FactDispute('conflicts', {})
-                present = {title.removesuffix('岗位') for person, title in batch['rows'] if not person}
+                present = {position_key(title) for person, title in batch['rows'] if not person}
                 batch['rows'].extend(['', name] for key, name in vacant.items() if key not in present)
                 facts = [f for i, f in enumerate(evidence, 1) if f in facts or i in vacancies.values()]
             # A model may cite just the first sentence of a distributed list.
@@ -2252,21 +2490,27 @@ class PlanningEngine:
                 names = {row[0] for row in batch['rows']}
                 facts = [f for f in evidence if f in facts or any(name in f['source'] for name in names)]
             quotes = [f['source'] for f in facts]
-            if not valid_batch(batch, quotes):
+            if not valid_batch(batch, quotes, independent_review=exact):
                 raise FactDispute('unsupported', {})
             if action == '岗位设置':
                 for row in batch['rows']:
+                    if row[2] == '普通':
+                        raise IntentFormatError('supervisor')
+                    if exact:
+                        continue
                     stem = row[0].removesuffix('岗位')
                     if stem and stem != row[0] and not any(row[0] in q for q in quotes) and any(stem in q for q in quotes):
                         row[0] = stem
-                    if row[2] == '普通':
-                        raise IntentFormatError('supervisor')
                     if not any(position_owner_supported(row[0], row[1], q) for q in quotes):
                         row[1] = ''
             batch['rows'] = canonical_rows(action, batch['rows'])
             return batch, facts
 
         payload = {'类别': action, '原文': sources}
+        if exact and organizations and action == '岗位设置':
+            payload['组织名称清单'] = organizations
+        if titles and action == '任职':
+            payload['岗位名称清单'] = titles
         if roots and action == '组织设置':
             payload['背景机构及引用名'] = roots
         if repair:
@@ -2278,7 +2522,15 @@ class PlanningEngine:
             messages = [{'role': 'system', 'content': system},
                         {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
             try:
-                return await self._checked_intent_response(messages, '提取' + action, extract)
+                batch, facts = await self._checked_intent_response(messages, '提取' + action, extract)
+                if exact and action == '岗位设置':
+                    changes = self._original_titles(batch['rows'], sources, skill)
+                    for row in batch['rows']:
+                        row[0] = changes.get(row[0], row[0])
+                    cited = await self._check_position_facts(batch['rows'], sources, skill, organizations)
+                    aliases.update(changes)
+                    facts = [f for i, f in enumerate(evidence, 1) if f in facts or i in cited]
+                return batch, facts
             except FactDispute:
                 if attempt:
                     raise IntentClarification(f'请确认{action}中的对象与对应关系。') from None

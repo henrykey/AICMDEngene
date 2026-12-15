@@ -76,12 +76,12 @@ def valid_batch_shape(batch):
     return True
 
 
-def valid_batch(batch, evidence):
+def valid_batch(batch, evidence, *, independent_review=False):
     if not valid_batch_shape(batch):
         return False
     action = batch['action']
     for row in batch['rows']:
-        if action == '岗位设置' and row[2] == '主管':
+        if not independent_review and action == '岗位设置' and row[2] == '主管':
             title = row[0].removesuffix('岗位').removeprefix(row[1])
             if not title or not any(
                     title in clause and re.search(r'主管|supervisor', clause, re.I)
@@ -233,12 +233,20 @@ def fill_roster_reply(intents, question, reply):
     """Bind only a complete answer to the same verified roster and question."""
     # The order of independent intentions may change after a correction.
     current = missing_roster_inputs([(item, []) for item in intents])
+    aliases = intents[0].get('root_aliases', {}) if intents else {}
+    for alias, name in aliases.items():
+        question = question.replace(f'“{alias}”对应的唯一组织编号', f'“{name}”对应的唯一组织编号')
     def fields(text):
         return sorted(text.removeprefix('请补充').removesuffix('。').split('、'))
 
     if not current or fields(question) != fields(current):
         raise MissingBatchInput('名单或待补充的资料已变化，请重新确认。')
     orgs, members = reply[:2]
+    if aliases:
+        normalized = {aliases.get(name, name): number for name, number in orgs.items()}
+        if len(normalized) != len(orgs):
+            raise MissingBatchInput('同一上级机构收到多个编号，请确认。')
+        orgs = normalized
     owners = reply[2] if len(reply) > 2 else {}
     used_owners = set()
     used_orgs, used_members = set(), set()
@@ -308,7 +316,7 @@ class RosterPlan:
 
         for row in batch['rows']:
             name, target = row[:2]
-            if write == ASSIGN:
+            if write == ASSIGN and not intent.get('exact_titles'):
                 # Resolve suffix variants only among this proposal's own position definitions.
                 target = target.removesuffix('岗位')
             key = (write, name) if write in (ORG, POSITION, MEMBER) else (write, name, target)
@@ -367,7 +375,7 @@ class RosterPlan:
                 pair(AFFILIATE, f'{name}的{action}为{target}', {
                     'path': {'id': member}, 'body': {'org_id': resolve(ORG, target), 'relation_type': relation}}, member)
                 continue
-            key = (write, name.removesuffix('岗位') if write == POSITION else name)
+            key = (write, name.removesuffix('岗位') if write == POSITION and not intent.get('exact_titles') else name)
             if key in self.objects:
                 raise MissingBatchInput(f'存在容易混淆的岗位名称“{name}”，请确认。')
             self.objects[key] = intent['id'], ref
