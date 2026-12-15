@@ -26,7 +26,7 @@ VACANCY = 'GET /v2/roles/{id}/members'
 CHECK_MEMBER = 'MCP.membership.list_members'
 
 
-def valid_batch(batch, evidence):
+def valid_batch_shape(batch):
     if not isinstance(batch, dict) or set(batch) != {'action', 'rows'}:
         return False
     action, rows = batch['action'], batch['rows']
@@ -39,15 +39,25 @@ def valid_batch(batch, evidence):
             return False
         if (not row[0] and action != '任职') or (not row[1] and action not in ('成员建档', '岗位设置')):
             return False
-        if action == '岗位设置' and row[2] not in ('主管', '普通'):
+        if action == '岗位设置' and row[2] not in ('主管', '非主管', '未说明', '普通'):
             return False
-        if action == '岗位设置' and row[2] == '主管':
-            title = row[0].removesuffix('岗位').removeprefix(row[1])
-            if not title or not any(title in quote and re.search(r'主管|supervisor', quote, re.I)
-                                    for quote in evidence):
-                return False
         if action == '组织设置' and (row[0].isdecimal() or row[2] not in ('部门', '团队')):
             return False
+    return True
+
+
+def valid_batch(batch, evidence):
+    if not valid_batch_shape(batch):
+        return False
+    action = batch['action']
+    for row in batch['rows']:
+        if action == '岗位设置' and row[2] == '主管':
+            title = row[0].removesuffix('岗位').removeprefix(row[1])
+            if not title or not any(
+                    title in clause and re.search(r'主管|supervisor', clause, re.I)
+                    and not re.search(r'不|未|非|取消|禁止|并无|不得|\bnot\b', clause, re.I)
+                    for quote in evidence for clause in re.split(r'[，,；;。]', quote)):
+                return False
         if action == '成员建档' and any(value and not any(value in quote for quote in evidence) for value in row):
             return False
         if row[1].isdecimal() and not any(re.search(r'(?<![0-9])' + row[1] + r'(?![0-9])', quote) for quote in evidence):
@@ -60,17 +70,44 @@ def position_owner_supported(title, org, quote):
     if not org or org not in quote:
         return False
     role = title.removesuffix('岗位') or title
-    if role.startswith(org) and role in quote:
-        return True
     label = role.removeprefix(org) or role
-    if label not in quote:
-        return False
-    # Accept explicit placement in either direction, including collective definitions.
     unit, post = re.escape(org), re.escape(label)
-    return bool(re.search(
-        rf'{post}.*?(?:属于|归属|设在|隶属|划归|belongs to|based in)\s*(?:了|于)?{unit}'
-        rf'|{unit}.*?(?:设|需要|新增|成立|配置|positions?|roles?).*?{post}'
-        rf'|(?:为|在){unit}(?:增设|设置|建立|创建|安排).*?{post}', quote, re.I))
+    for clause in re.split(r'[，,；;。]', quote):
+        if re.search(r'不属于|不归属|不设|未设|禁止|取消|不得|并非|不在|不需要|不新增|\bnot\b', clause, re.I):
+            continue
+        if role.startswith(org) and role in clause:
+            return True
+        if (re.search(rf'{post}(?:岗位)?(?:属于|归属|设在|隶属|划归|\s*belongs to|\s*based in)\s*(?:了|于)?{unit}', clause, re.I)
+                or re.search(rf'{unit}.*?(?:设|需要|新增|成立|配置|positions?|roles?).*?{post}', clause, re.I)):
+            return True
+    return bool(re.search(rf'{post}(?:岗位)?[，,]这个岗位属于{unit}', quote))
+
+
+def check_position_list(intent, facts, batch):
+    """Return None for open-ended wording, False for a provable mismatch."""
+    if batch['action'] != '岗位设置' or len(facts) != 1:
+        return None
+    text = facts[0]['source'].strip().rstrip('。')
+    if re.search(r'不|未|非|除|主管|取消|仅限|禁止|分别|兼任', text):
+        return None
+    match = re.fullmatch(
+        r'(?P<org>[\w-]+?)(?:需要|设置|设立|新增|增设)'
+        r'(?P<names>[\w、-]+?)(?P<count>\d{1,5}|[一二三四五六七八九十两])个岗位', text)
+    if not match:
+        return None
+    names = re.split('[、和及]', match['names'])
+    number = match['count'].replace('两', '二')
+    count = int(number) if number.isdecimal() else '零一二三四五六七八九十'.index(number)
+    if count < 2 or len(names) != count or len(set(names)) != count or not all(names):
+        return None
+    rows = batch['rows']
+    if text != intent['description'].strip().rstrip('。'):
+        return None
+    if len(rows) != count or set(names) != {name for name, _, _ in rows}:
+        return False
+    if any(org != match['org'] or flag != '未说明' for _, org, flag in rows):
+        return False
+    return True
 
 
 def batch_commands(batch):

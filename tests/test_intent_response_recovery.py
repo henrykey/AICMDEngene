@@ -252,7 +252,7 @@ async def test_inventory_repair_revisits_long_source_and_keeps_dependencies():
     engine._extract_intent_details = AsyncMock(return_value={'facts': [], 'missing': []})
     entries = [dict(ROLE)]
     await engine._review_intent_inventory(REQUEST, entries, None, (SOURCE, 8192))
-    engine._prepare_planning_text.assert_awaited_once_with(SOURCE, 8192)
+    engine._prepare_planning_text.assert_awaited_once_with(SOURCE, 8192, skill=None)
     assert entries[1]['depends_on'] == ['jobs']
     assert engine._extract_intent_details.await_args.args[0] is SOURCE
 

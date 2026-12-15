@@ -175,9 +175,10 @@ async def test_clarification_facts_belong_to_their_intent_not_global_rules():
     engine._generate_plan_response = AsyncMock(return_value=json.dumps({
         'intents': [{'id': 'm', 'module': 'member', 'description': '建档', 'depends_on': []}]}))
     request = TaskRequest(goal='建立成员', conversation_history=[{'role': 'user', 'content': '姓名是小梁'}])
-    await engine._decompose_business_intents(request, None)
+    skill = {'text': '## 规划阶段指导\n### 意图拆分\n具体资料不写入global_constraints'}
+    await engine._decompose_business_intents(request, skill)
     messages = engine._generate_plan_response.await_args.kwargs['messages']
-    assert '不写入global_constraints' in messages[0]['content']
+    assert '具体资料不写入global_constraints' in messages[0]['content']
     assert json.loads(messages[-1]['content'])['clarifications'] == ['姓名是小梁']
 
 
@@ -472,3 +473,143 @@ async def test_position_ownership_is_checked_against_original_sentences_without_
     details = await engine._extract_intent_details(TaskRequest(goal='财务部设置出纳和会计。'),
         {'module': 'role', 'description': '在财务部设两个岗位'}, {'text': 'skill'})
     assert all(r[1] == '财务部' for r in details['batch']['rows'])
+
+
+@pytest.mark.parametrize('title,org,text', [
+    ('出纳', '财务部', '出纳不属于财务部。'),
+    ('出纳', '财务部', '财务部设置会计，行政部设置出纳。'),
+    ('出纳', '财务部', '财务部不设置出纳。'),
+    ('出纳', '财务部', '财务部设置会计，出纳属于行政部。'),
+])
+def test_owner_cannot_cross_negative_or_unrelated_clauses(title, org, text):
+    from src.services.membership_batch_planning import position_owner_supported
+    assert not position_owner_supported(title, org, text)
+
+
+@pytest.mark.parametrize('text', [
+    '财务部设出纳，出纳不是主管岗位。',
+    '财务部设出纳和会计，只有会计是主管岗位。',
+    '财务部设出纳，未指定主管。',
+])
+def test_reject_supervisor_without_positive_relation(text):
+    from src.services.membership_batch_planning import valid_batch
+    assert not valid_batch({'action': '岗位设置', 'rows': [['出纳', '财务部', '主管']]}, [text])
+
+
+@pytest.mark.parametrize('state', ['未说明', '非主管'])
+def test_non_positive_status_never_sets_or_removes_supervisor(state):
+    from src.services.membership_batch_planning import valid_batch, RosterPlan, POSITION, READ
+    item = group('r', '岗位设置', [['出纳', '17', state]])
+    assert valid_batch(item['source_details']['batch'], ['组织17设置出纳。'])
+    steps, _ = RosterPlan().expand(item, 0, set())
+    assert [s['command'] for s in steps] == [POSITION, READ[POSITION]]
+
+
+@pytest.mark.asyncio
+async def test_stage_guidance_combines_sources_and_rows_and_isolates_review():
+    engine = PlanningEngine(None)
+    skill = {'text': '## 规划阶段指导\n### 资料提取\n仅用于提取\n\n第二段规则\n### 事实复核\n仅用于复核'}
+    answer = {'consistent': True, 'passages': [1], 'missing': [],
+              'batch': {'action': '岗位设置', 'rows': [['会计', '财务部', '未说明'], ['出纳', '财务部', '非主管']]}}
+    engine._generate_plan_response = AsyncMock(side_effect=map(json.dumps, [
+        answer, {'conflicts': [], 'unsupported': [], 'complete': True}]))
+    request = TaskRequest(goal='财务部设会计和出纳，出纳不是主管。')
+    result = await engine._extract_intent_details(request, {'module': 'role', 'description': request.goal}, skill)
+    calls = engine._generate_plan_response.await_args_list
+    assert len(calls) == 2
+    assert result['batch'] == answer['batch']
+    assert '第二段规则' in str(calls[0]) and '仅用于复核' not in str(calls[0])
+    assert '仅用于复核' in str(calls[1]) and '仅用于提取' not in str(calls[1])
+
+
+@pytest.mark.asyncio
+async def test_exact_position_list_needs_no_second_model_verdict():
+    engine = PlanningEngine(None)
+    goal = '公司需要总经理、技术总监和运营总监三个岗位。'
+    answer = {'consistent': True, 'passages': [1], 'missing': [],
+              'batch': {'action': '岗位设置', 'rows': [[n, '公司', '未说明'] for n in ('总经理', '技术总监', '运营总监')]}}
+    engine._generate_plan_response = AsyncMock(side_effect=[json.dumps(answer)])
+    result = await engine._extract_intent_details(TaskRequest(goal=goal), {'module': 'role', 'description': goal},
+        {'text': '## 规划阶段指导\n### 资料提取\n按原文提取'})
+    assert result['batch'] == answer['batch']
+    assert engine._generate_plan_response.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('names', [('出纳',), ('会计', '出纳', '主管'), ('出纳', '出纳')])
+async def test_incomplete_or_extra_positions_cannot_pass_by_self_review(names):
+    from src.services.planning_engine import FactDispute
+    engine = PlanningEngine(None)
+    goal = '财务部设置会计、出纳两个岗位。'
+    engine._generate_plan_response = AsyncMock(side_effect=map(json.dumps, [
+        {'consistent': True, 'passages': [1], 'missing': [],
+         'batch': {'action': '岗位设置', 'rows': [[n, '财务部', '未说明'] for n in names]}},
+        {'conflicts': [], 'unsupported': [], 'complete': True}]))
+    with pytest.raises(FactDispute):
+        await engine._extract_intent_details(TaskRequest(goal=goal), {'module': 'role', 'description': goal},
+            {'text': '## 规划阶段指导\n### 资料提取\n按原文提取\n### 事实复核\n核对原文'})
+
+
+@pytest.mark.asyncio
+async def test_swapped_appointments_stay_subject_to_review_and_correction():
+    engine = PlanningEngine(None)
+    goal = '小何任会计，小文任出纳。'
+    def answer(people):
+        return {'consistent': True, 'passages': [1], 'missing': [],
+                'batch': {'action': '任职', 'rows': [[people[0], '会计'], [people[1], '出纳']]}}
+    engine._generate_plan_response = AsyncMock(side_effect=map(json.dumps, [
+        answer(['小文', '小何']), {'conflicts': ['对应关系错误'], 'unsupported': [], 'complete': False},
+        answer(['小何', '小文']), {'conflicts': [], 'unsupported': [], 'complete': True}]))
+    skill = {'text': '## 规划阶段指导\n### 资料提取\n提取\n### 事实复核\n核对\n### 争议回查\n回查'}
+    result = await engine._verified_intent_details(TaskRequest(goal=goal),
+        {'module': 'member', 'description': goal}, skill, None)
+    assert result['batch'] == answer(['小何', '小文'])['batch']
+    assert engine._generate_plan_response.await_count == 4
+
+
+@pytest.mark.parametrize('text', ['### 资料提取\n缺复核', '### 事实复核\nA\n### 事实复核\nB'])
+def test_malformed_stage_skill_cannot_fall_back_to_unrelated_guidance(text):
+    from src.services.planning_engine import _guide, IntentFormatError
+    with pytest.raises(IntentFormatError):
+        _guide({'text': '## 规划阶段指导\n' + text}, '事实复核', '{}')
+
+
+@pytest.mark.asyncio
+async def test_new_skill_does_not_let_an_org_table_replace_a_role_request():
+    from src.services.planning_engine import FactDispute
+    engine = PlanningEngine(None)
+    goal = '公司设出纳和会计。'
+    engine._generate_plan_response = AsyncMock(side_effect=map(json.dumps, [
+        {'consistent': True, 'passages': [1], 'missing': [],
+         'batch': {'action': '组织设置', 'rows': [['出纳', '公司', '部门']]}},
+        {'conflicts': [], 'unsupported': [], 'complete': True}]))
+    with pytest.raises(FactDispute):
+        await engine._extract_intent_details(TaskRequest(goal=goal), {'module': 'role', 'description': goal},
+            {'text': '## 规划阶段指导\n### 资料提取\n按原文提取\n### 事实复核\n核对原文'})
+
+
+@pytest.mark.asyncio
+async def test_staged_review_cannot_ignore_an_explicit_question():
+    from src.services.planning_engine import IntentClarification
+    engine = PlanningEngine(None)
+    goal = '把小何分配到研发部。'
+    answer = {'consistent': True, 'passages': [1], 'missing': [], 'batch': None}
+    review = {'conflicts': [], 'unsupported': [], 'complete': True, 'question': '是主要还是附加归属？'}
+    engine._generate_plan_response = AsyncMock(side_effect=map(json.dumps, [answer, review, answer, review]))
+    with pytest.raises(IntentClarification) as err:
+        await engine._verified_intent_details(TaskRequest(goal=goal), {'module': 'member', 'description': goal},
+            {'text': '## 规划阶段指导\n### 资料提取\n提取\n### 事实复核\n核对\n### 争议回查\n回查'}, None)
+    assert err.value.question == review['question']
+
+
+@pytest.mark.asyncio
+async def test_broken_combined_rows_use_format_retry_without_business_question():
+    from src.services.planning_engine import IntentFormatError
+    engine = PlanningEngine(None)
+    broken = {'consistent': True, 'passages': [1], 'missing': [],
+              'batch': {'action': '岗位设置', 'rows': [['会计']]}}
+    engine._generate_plan_response = AsyncMock(side_effect=[json.dumps(broken)] * 2)
+    with pytest.raises(IntentFormatError):
+        await engine._verified_intent_details(TaskRequest(goal='设置会计、出纳。'),
+            {'module': 'role', 'description': '设置岗位'}, {'text': '## 规划阶段指导\n### 资料提取\n提取'}, None)
+    assert engine._generate_plan_response.await_count == 2
