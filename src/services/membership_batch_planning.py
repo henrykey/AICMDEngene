@@ -1,0 +1,307 @@
+"""Expand verified, homogeneous roster facts into proposals. No tool calls."""
+import re
+
+from src.services.membership_contracts import member_create_payload
+
+
+class MissingBatchInput(ValueError):
+    pass
+
+
+ORG = 'MCP.membership.create_org'
+POSITION = 'MCP.membership.create_role'
+MEMBER = 'MCP.membership.create_member'
+ASSIGN = 'MCP.membership.assign_role'
+AFFILIATE = 'POST /v2/members/{id}/orgs'
+SUPERVISOR_WRITE = 'PUT /v2/orgs/{id}/supervisor-role'
+SUPERVISOR_READ = 'GET /v2/orgs/{id}/supervisor-role'
+READ = {
+    ORG: 'GET /v2/orgs/{id}', POSITION: 'GET /v2/roles/{id}', MEMBER: 'MCP.membership.get_member',
+    ASSIGN: 'GET /v2/members/{id}/roles', AFFILIATE: 'GET /v2/members/{id}/orgs',
+    SUPERVISOR_WRITE: SUPERVISOR_READ,
+}
+ACTIONS = {'组织设置': ORG, '岗位设置': POSITION, '成员建档': MEMBER, '任职': ASSIGN,
+           '主要归属': AFFILIATE, '附加归属': AFFILIATE}
+VACANCY = 'GET /v2/roles/{id}/members'
+CHECK_MEMBER = 'MCP.membership.list_members'
+
+
+def valid_batch(batch, evidence):
+    if not isinstance(batch, dict) or set(batch) != {'action', 'rows'}:
+        return False
+    action, rows = batch['action'], batch['rows']
+    if not isinstance(action, str) or action not in ACTIONS or not isinstance(rows, list) or not rows:
+        return False
+    width = 3 if ACTIONS[action] in (ORG, POSITION, MEMBER) else 2
+    for row in rows:
+        if not isinstance(row, list) or len(row) != width or any(
+                not isinstance(value, str) or value != value.strip() for value in row):
+            return False
+        if (not row[0] and action != '任职') or (not row[1] and action not in ('成员建档', '岗位设置')):
+            return False
+        if action == '岗位设置' and row[2] not in ('主管', '普通'):
+            return False
+        if action == '岗位设置' and row[2] == '主管':
+            title = row[0].removesuffix('岗位').removeprefix(row[1])
+            if not title or not any(title in quote and re.search(r'主管|supervisor', quote, re.I)
+                                    for quote in evidence):
+                return False
+        if action == '组织设置' and (row[0].isdecimal() or row[2] not in ('部门', '团队')):
+            return False
+        if action == '成员建档' and any(value and not any(value in quote for quote in evidence) for value in row):
+            return False
+        if row[1].isdecimal() and not any(re.search(r'(?<![0-9])' + row[1] + r'(?![0-9])', quote) for quote in evidence):
+            return False
+    return True
+
+
+def position_owner_supported(title, org, quote):
+    """An appointment or an employee's department alone cannot locate a position."""
+    if not org or org not in quote:
+        return False
+    role = title.removesuffix('岗位') or title
+    if role.startswith(org) and role in quote:
+        return True
+    label = role.removeprefix(org) or role
+    if label not in quote:
+        return False
+    # Accept explicit placement in either direction, including collective definitions.
+    unit, post = re.escape(org), re.escape(label)
+    return bool(re.search(
+        rf'{post}.*?(?:属于|归属|设在|隶属|划归|belongs to|based in)\s*(?:了|于)?{unit}'
+        rf'|{unit}.*?(?:设|需要|新增|成立|配置|positions?|roles?).*?{post}'
+        rf'|(?:为|在){unit}(?:增设|设置|建立|创建|安排).*?{post}', quote, re.I))
+
+
+def batch_commands(batch):
+    action, rows = batch['action'], batch['rows']
+    write = ACTIONS[action]
+    names = [write, READ[write]]
+    if write == POSITION and any(row[2] == '主管' for row in rows):
+        names.extend([SUPERVISOR_WRITE, SUPERVISOR_READ])
+    if write == MEMBER:
+        names.append(CHECK_MEMBER)
+    if write == ASSIGN and any(not row[0] for row in rows):
+        names.append(VACANCY)
+    return names
+
+
+def missing_roster_inputs(intent_batches):
+    """Collect missing inputs before building a partial proposal."""
+    missing = []
+    orgs = set()
+    for intent, _ in intent_batches:
+        batch = intent.get('source_details', {}).get('batch')
+        if not batch:
+            continue
+        operation = ACTIONS[batch['action']]
+        for row in batch['rows']:
+            name, target = row[:2]
+            if operation == MEMBER and (not target or not row[2]):
+                missing.append('新成员的用户名和邮箱（按姓名对应）')
+            if operation in (ORG, POSITION, AFFILIATE):
+                if not target:
+                    missing.append(f'“{name}”的所属组织')
+                elif not target.isdecimal() and target not in orgs:
+                    missing.append(f'“{target}”对应的唯一组织编号')
+            if operation == ORG:
+                orgs.add(name)
+    if missing:
+        return '请补充' + '、'.join(dict.fromkeys(missing)) + '。'
+
+
+def parse_roster_reply(question, text):
+    """Only accept a pure list of values. Prose and corrections need intent review."""
+    if not question.startswith('请补充') or not ('唯一组织编号' in question or '用户名和邮箱' in question):
+        return None
+    orgs, members = {}, {}
+    for line in re.split(r'[。；;\n]+', text.strip().rstrip('。；;')):
+        line = line.strip()
+        number = re.fullmatch(r'(.+?)(?:组织)?编号\s*(?:是|为|[:：])?\s*([1-9][0-9]*)', line)
+        if number:
+            name, value = number.groups()
+            if name in orgs or f'“{name}”对应的唯一组织编号' not in question:
+                return None
+            orgs[name] = value
+            continue
+        line = re.sub(r'^(?:新?成员的?)?姓名[、,，]用户名(?:和|[、,，])邮箱(?:分别)?为?[:：]', '', line)
+        fields = re.split(r'\s*[,，\t]\s*', line)
+        if len(fields) != 3 or not all(fields) or '用户名和邮箱' not in question:
+            return None
+        name, login, email = fields
+        if name in members or not re.fullmatch(r'[^\s@]+@[^\s@]+', email):
+            return None
+        members[name] = [login, email]
+    return orgs, members
+
+
+def split_roster_reply(question, text):
+    """Keep business changes in the user history, separate from requested values."""
+    if not question.startswith('请补充'):
+        return None, text
+    values, owners, changes = [], {}, []
+    for line in re.split(r'[。；;\n]+', text):
+        line = line.strip()
+        if not line:
+            continue
+        if parse_roster_reply(question, line):
+            values.append(line)
+            continue
+        owner = re.fullmatch(r'(.+?)(?:属于|归属|设在)([^，,、：:]+)', line)
+        if owner and f'“{owner[1]}”的所属组织' in question:
+            if owner[1] in owners:
+                raise MissingBatchInput('同一岗位指定了多个所属组织，请确认。')
+            owners[owner[1]] = owner[2]
+        else:
+            changes.append(line)
+    if not values and not owners:
+        return None, text
+    parsed = parse_roster_reply(question, '。'.join(values)) if values else ({}, {})
+    if not parsed:
+        raise MissingBatchInput('资料重复或无法对应，请核对后补充。')
+    return (*parsed, owners), '。'.join(changes)
+
+
+def fill_roster_reply(intents, question, reply):
+    """Bind only a complete answer to the same verified roster and question."""
+    # The order of independent intentions may change after a correction.
+    current = missing_roster_inputs([(item, []) for item in intents])
+    def fields(text):
+        return sorted(text.removeprefix('请补充').removesuffix('。').split('、'))
+
+    if not current or fields(question) != fields(current):
+        raise MissingBatchInput('名单或待补充的资料已变化，请重新确认。')
+    orgs, members = reply[:2]
+    owners = reply[2] if len(reply) > 2 else {}
+    used_owners = set()
+    used_orgs, used_members = set(), set()
+    changes = []
+    for intent in intents:
+        batch = intent['source_details'].get('batch')
+        if not batch:
+            continue
+        for row in batch['rows']:
+            name, target = row[:2]
+            if batch['action'] == '岗位设置' and not target and name in owners:
+                if name in used_owners:
+                    raise MissingBatchInput('存在同名岗位，请确认归属。')
+                used_owners.add(name)
+                changes.append((row, [orgs.get(owners[name], owners[name]), row[2]]))
+            elif batch['action'] == '成员建档' and name in members:
+                if name in used_members or any(old and old != new for old, new in zip(row[1:], members[name])):
+                    raise MissingBatchInput('成员身份有冲突，请核对姓名、用户名和邮箱。')
+                used_members.add(name)
+                changes.append((row, members[name]))
+            elif ACTIONS[batch['action']] in (ORG, POSITION, AFFILIATE) and target in orgs:
+                used_orgs.add(target)
+                changes.append((row, [orgs[target], *row[2:]]))
+    if used_owners != owners.keys() or used_orgs != orgs.keys() or used_members != members.keys():
+        raise MissingBatchInput('答复含有无法对应的组织或成员，请核对。')
+    for row, values in changes:
+        row[1:] = values
+
+
+class RosterPlan:
+    def __init__(self):
+        self.objects = {}
+        self.effects = set()
+        self.vacant = set()
+        self.occupied = set()
+        self.primary = set()
+
+    def expand(self, intent, start, predecessors):
+        batch = intent['source_details']['batch']
+        action = batch['action']
+        write = ACTIONS[action]
+        draft, requirements = [], []
+
+        def add(command, description, **params):
+            draft.append(dict(command=command, description=description, params=params))
+            return start + len(draft)
+
+        def resolve(kind, name):
+            if kind == ORG and name.isdecimal() and int(name) > 0:
+                return int(name)
+            target = self.objects.get((kind, name))
+            if not target:
+                domain = {ORG: '组织', POSITION: '岗位', MEMBER: '成员'}[kind]
+                raise MissingBatchInput(f'请明确{domain}“{name}”的身份，当前方案无法唯一定位。')
+            owner, ref = target
+            if owner != intent['id'] and owner not in predecessors:
+                raise ValueError('Missing batch dependency')
+            return ref
+
+        def pair(command, label, params, read_id=None):
+            number = add(command, label, **params)
+            ref = f'$.steps[{number - 1}].response.id'
+            read = {'member_id': ref} if command == MEMBER else {'path': {'id': read_id or ref}}
+            check = add(READ[command], '核对' + label, **read)
+            requirements.append(dict(requirement=label, verification_kind='state', steps=[number, check]))
+            return ref
+
+        for row in batch['rows']:
+            name, target = row[:2]
+            if write == ASSIGN:
+                # Resolve suffix variants only among this proposal's own position definitions.
+                target = target.removesuffix('岗位')
+            key = (write, name) if write in (ORG, POSITION, MEMBER) else (write, name, target)
+            if key in self.effects:
+                raise ValueError('Duplicate or conflicting roster operation')
+            self.effects.add(key)
+            if write == ORG:
+                ref = pair(ORG, f'设置组织{name}，上级为{target}', dict(
+                    name=name, parent_id=resolve(ORG, target), type={'部门': 'dept', '团队': 'team'}[row[2]]))
+            elif write == POSITION:
+                if not target:
+                    raise MissingBatchInput(f'请说明岗位“{name}”属于哪个组织。')
+                org = resolve(ORG, target)
+                ref = pair(POSITION, f'设置{target}的岗位{name}', dict(name=name, org_id=org, is_position=True))
+                if row[2] == '主管':
+                    if (SUPERVISOR_WRITE, org) in self.effects:
+                        raise ValueError('Conflicting supervisor assignments')
+                    self.effects.add((SUPERVISOR_WRITE, org))
+                    pair(SUPERVISOR_WRITE, f'指定{name}为{target}主管岗位',
+                         {'path': {'id': org}, 'body': {'supervisor_role_id': ref}}, org)
+            elif write == MEMBER:
+                email = row[2]
+                if not target or not email:
+                    raise MissingBatchInput('请补充新成员的用户名和邮箱，并注明各自对应的姓名。')
+                member_create_payload(target, email, full_name=name)
+                for field, value in [('用户名', target), ('邮箱', email)]:
+                    identity = (field, value.casefold())
+                    if identity in self.effects:
+                        raise MissingBatchInput(f'名单中有重复的{field}，请核对后补充。')
+                    self.effects.add(identity)
+                    label = f'核对{name}的{field}是否重复'
+                    number = add(CHECK_MEMBER, label, search=value)
+                    requirements.append(dict(requirement=label, verification_kind='query', steps=[number]))
+                ref = pair(MEMBER, f'创建成员{name}', dict(username=target, email=email, full_name=name))
+            elif write == ASSIGN:
+                position = resolve(POSITION, target)
+                if (name and position in self.vacant) or (not name and position in self.occupied):
+                    raise MissingBatchInput(f'岗位“{target}”同时要求空缺和任职，请确认。')
+                if not name:
+                    self.vacant.add(position)
+                    label = f'查询{target}的任职名单，核对空缺'
+                    number = add(VACANCY, label, path={'id': position})
+                    requirements.append(dict(requirement=label, verification_kind='query', steps=[number]))
+                else:
+                    self.occupied.add(position)
+                    member = resolve(MEMBER, name)
+                    pair(ASSIGN, f'{name}担任{target}', dict(member_id=member, role_id=position), member)
+                continue
+            else:
+                member = resolve(MEMBER, name)
+                relation = 'primary' if action == '主要归属' else 'secondary'
+                if relation == 'primary':
+                    if member in self.primary:
+                        raise MissingBatchInput(f'请确认{name}唯一的主要归属。')
+                    self.primary.add(member)
+                pair(AFFILIATE, f'{name}的{action}为{target}', {
+                    'path': {'id': member}, 'body': {'org_id': resolve(ORG, target), 'relation_type': relation}}, member)
+                continue
+            key = (write, name.removesuffix('岗位') if write == POSITION else name)
+            if key in self.objects:
+                raise MissingBatchInput(f'存在容易混淆的岗位名称“{name}”，请确认。')
+            self.objects[key] = intent['id'], ref
+        return draft, requirements

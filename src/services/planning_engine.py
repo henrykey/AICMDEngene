@@ -26,7 +26,28 @@ from src.services.command_retriever import CommandRetriever
 from src.services.task_mode_selector import TaskModeSelector
 from src.mcp.registry import MCPRegistry
 
+from src.services.membership_batch_planning import (
+    RosterPlan, MissingBatchInput, SUPERVISOR_READ, SUPERVISOR_WRITE, batch_commands as required_contracts, valid_batch,
+    missing_roster_inputs, split_roster_reply, fill_roster_reply, position_owner_supported,
+)
+
 logger = logging.getLogger(__name__)
+
+
+def resource_id_reference(command, index):
+    field = {'GET /api/v1/resources/{systemCode}': 'id', 'MCP.membership.lookup_resource': 'resource_id',
+             'MCP.membership.create_resource': 'id', 'POST /v2/resources': 'id'}.get(command)
+    return f'$.steps[{index}].response.{field}' if field else None
+
+
+class IntentClarification(Exception):
+    def __init__(self, question):
+        self.question = question
+        super().__init__('Business clarification required')
+
+
+class IntentCoverageError(Exception):
+    pass
 
 class DateTimeEncoder(JSONEncoder):
     def default(self, o):
@@ -923,33 +944,118 @@ class PlanningEngine:
         }
         commands: List[Dict[str, Any]] = []
         retrieval_result = None
+        intent_batches = []
 
         if self.command_retriever:
-            search_queries = await self._command_search_queries(request.goal, request.conversation_history, skill)
-            try:
-                source_types = None
-                preferred_server_names = request.context.preferred_mcp_servers if request.context else None
-                if resolved_mode == "mcp":
-                    source_types = ["mcp_tool"]
-                elif request.context and request.context.preferred_sources:
-                    source_types = request.context.preferred_sources
+            source_types = None
+            preferred_server_names = request.context.preferred_mcp_servers if request.context else None
+            if resolved_mode == "mcp":
+                source_types = ["mcp_tool"]
+            elif request.context and request.context.preferred_sources:
+                source_types = request.context.preferred_sources
 
-                retrieval_result = await self.command_retriever.retrieve(
-                    goal=request.goal,
-                    search_queries=search_queries,
-                    tenant_id=tenant_id,
-                    candidate_limit=request.context.candidate_limit if request.context else None,
-                    source_types=source_types,
-                    source_names=preferred_server_names,
-                    user_id=user_id,
-                    auth_token=auth_token,
-                    preferred_backend=request.context.retrieval_backend if request.context else None,
-                )
-            except Exception as e:
-                logger.error("Planning _plan_task failed error_type=%s", type(e).__name__)
-                raise RuntimeError(f"Unable to plan because DocIntel is unavailable: {e}") from e
-            commands = await self._select_retrieved_commands(request.goal, search_queries, retrieval_result, skill)
-            retrieval_diagnostics.update(retrieval_result.get("diagnostics", {}))
+            # Membership planning is decomposed before command retrieval. Other consumers
+            # retain their existing command-search contract.
+            library = getattr(self.command_retriever, 'system_library', None)
+            from src.services.system_command_library import LIBRARY_NAME
+            uses_system = library is not None and (not preferred_server_names or
+                bool({'membership', LIBRARY_NAME}.intersection(preferred_server_names)))
+            history = list(request.conversation_history or [])
+            if history and history[0].role == 'user' and history[0].content == request.goal:
+                history = history[1:]
+            reply = None
+            objective = request
+            try:
+                if (skill and len(history) == 2 and history[0].role == 'assistant' and history[1].role == 'user'
+                        and not source_types and uses_system):
+                    reply, changes = split_roster_reply(history[0].content, history[1].content)
+                    if reply:
+                        history = [ConversationMessage(role='user', content=changes)] if changes else []
+                if history != list(request.conversation_history or []):
+                    objective = request.model_copy(update={'conversation_history': history})
+                if skill and len(request.goal) + sum(len(t.content) for t in history if t.role == 'user') > 2000:
+                    window = await llm_client.planning_context_window(tenant_id, user_id, auth_token)
+                    objective = await self._prepare_planning_text(objective, window)
+                if reply and objective.conversation_history:
+                    intents = await self._revise_roster_intents(objective, skill)
+                else:
+                    intents = await self._decompose_business_intents(objective, skill) if skill else None
+                if intents:
+                    await self._review_intent_inventory(objective, intents, skill)
+                    if reply:
+                        fill_roster_reply(intents, request.conversation_history[-2].content, reply)
+            except (IntentClarification, MissingBatchInput) as clarification:
+                question = str(clarification) if isinstance(clarification, MissingBatchInput) else clarification.question
+                assistant_message, user_plan = self._build_user_plan_summary(request.goal, question=question)
+                return TaskPlanResponse(type='clarification_needed', confidence=0.0, question=question,
+                    assistant_message=assistant_message, user_plan=user_plan, resolved_mode=resolved_mode,
+                    retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics))
+            except IntentCoverageError:
+                return TaskPlanResponse(type='planning_failed', confidence=0.0, resolved_mode=resolved_mode,
+                    assistant_message='意图拆分尚未覆盖完整目标，已停止，请检查后重试。',
+                    retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics))
+            goals = [intent['description'] for intent in intents] if intents else [request.goal]
+            combined_raw, combined_prompt, selected = {}, {}, {}
+            library_before = await library.state() if uses_system and intents else None
+            for intent_index, intent_goal in enumerate(goals):
+                # Never share retrieval results across requests, identities or publications.
+                detail = intents[intent_index].get('source_details', {}) if intents else {}
+                roster = detail.get('batch')
+                if roster and (not uses_system or source_types or intents[intent_index].get('global_constraints')):
+                    detail.pop('batch')
+                    roster = None
+                required = required_contracts(roster) if roster else []
+                if required:
+                    search_queries = [name for name in required if name not in combined_raw]
+                else:
+                    search_queries = await self._command_search_queries(
+                        intent_goal, None if intents else request.conversation_history, skill)
+                try:
+                    batch = await self.command_retriever.retrieve(
+                        goal=intent_goal,
+                        search_queries=search_queries,
+                        tenant_id=tenant_id,
+                        candidate_limit=request.context.candidate_limit if request.context else None,
+                        source_types=source_types,
+                        source_names=preferred_server_names,
+                        user_id=user_id,
+                        auth_token=auth_token,
+                        preferred_backend=request.context.retrieval_backend if request.context else None,
+                    ) if search_queries else {}
+                except Exception as e:
+                    logger.error("Planning _plan_task failed error_type=%s", type(e).__name__)
+                    raise RuntimeError(f"Unable to plan because DocIntel is unavailable: {e}") from e
+                for row in batch.get('raw_candidates') or batch.get('prompt_candidates') or []:
+                    combined_raw[row['command']] = row
+                if required:
+                    limit = request.context.candidate_limit if request.context else None
+                    if (limit and len(required) > limit) or any(
+                            combined_raw.get(name, {}).get('sourceName') != LIBRARY_NAME
+                            or combined_raw[name].get('available') is False for name in required):
+                        return TaskPlanResponse(type='planning_failed', confidence=0.0, resolved_mode=resolved_mode,
+                            assistant_message='缺少本次批量操作或独立核验所需的命令合同，已停止规划。')
+                    batch_commands = [combined_raw[name] for name in required]
+                else:
+                    batch_commands = await self._select_retrieved_commands(
+                        intent_goal, search_queries, batch, skill, intent=bool(intents))
+                if not batch_commands:
+                    raise RuntimeError("Unable to plan because DocIntel returned no command candidates for an intent")
+                if intents:
+                    intent_batches.append((intents[intent_index], batch_commands))
+                for row in batch.get('prompt_candidates') or []:
+                    combined_prompt[row['command']] = row
+                for row in batch_commands:
+                    selected[row['command']] = row
+                retrieval_diagnostics.update(batch.get('diagnostics', {}))
+            if library_before is not None:
+                library_after = await library.state()
+                if library_after.get('sync_status') != 'synced' or any(
+                        library_before.get(key) != library_after.get(key)
+                        for key in ('publication_id', 'source_hash', 'revision')):
+                    raise RuntimeError('System command library changed during intent retrieval')
+            commands = list(selected.values())
+            retrieval_result = {'raw_candidates': list(combined_raw.values()),
+                                'prompt_candidates': list(combined_prompt.values())}
 
         if not commands:
             if self.command_retriever:
@@ -1003,7 +1109,9 @@ class PlanningEngine:
         self._add_skill_guidance(prompt_messages, skill)
         # 3. AI Planning
         try:
-            if request._prior_draft:
+            if intent_batches:
+                plan_data = await self._plan_each_intent(intent_batches, tenant_id, request, skill)
+            elif request._prior_draft:
                 plan_data = await self._repair_draft_plan(request,
                     [PlanStep(**step) for step in request._prior_draft['steps']],
                     GoalCoverageReview.model_validate(request._prior_draft['review']),
@@ -1057,21 +1165,36 @@ class PlanningEngine:
             if "plan" in plan_data and plan_data["plan"]:
                 for index, s in enumerate(plan_data["plan"], 1):
                     steps.append(PlanStep(**dict(s, step=index)))
-            steps = self._augment_member_lookup_plan(request.goal, steps)
-            steps = self._augment_member_mcp_lookup_plan(request.goal, steps)
+            if not intent_batches:
+                steps = self._augment_member_lookup_plan(request.goal, steps)
+                steps = self._augment_member_mcp_lookup_plan(request.goal, steps)
             steps = self._normalize_member_resolution_references(steps)
             goal_review = None
             if steps and not plan_data.get('question'):
                 commands = self._ground_draft_contracts(steps, commands, retrieval_result)
                 retrieval_diagnostics.update(prompt_candidate_count=len(commands),
                     top_commands=[row['command'] for row in commands[:5]])
-                steps, goal_review, coverage_question = await self._ensure_goal_coverage(
-                    request, steps, tenant_id, user_id, auth_token, commands=commands, skill=skill)
+                if intent_batches:
+                    goal_review = await self._review_intent_slices(intent_batches, plan_data['intent_spans'], steps, skill)
+                    coverage_question = goal_review.question
+                else:
+                    steps, goal_review, coverage_question = await self._ensure_goal_coverage(
+                        request, steps, tenant_id, user_id, auth_token, commands=commands, skill=skill)
                 if not goal_review.covered or coverage_question:
                     return TaskPlanResponse(type='clarification_needed' if coverage_question else 'planning_failed',
                         confidence=0, question=coverage_question, goalReview=goal_review,
                         assistantMessage=coverage_question or '方案暂未覆盖完整目标，已停止，请检查未完成事项后重试。',
                         resolved_mode=resolved_mode, retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics))
+            if intent_batches and steps:
+                contracts = {row['command']: row for row in retrieval_result.get('raw_candidates', [])}
+                for index, step in enumerate(steps):
+                    contract = contracts.get(step.command)
+                    if contract is None:
+                        raise ValueError('Final plan contains an ungrounded command')
+                    self._validate_intent_parameters(step, contract)
+                    for ref in self._intent_references(step.params):
+                        if ref >= index:
+                            raise ValueError('Final plan references an unavailable step')
             llm_summary = self._build_llm_summary(steps)
 
             assistant_message, user_plan = self._build_user_plan_summary(
@@ -1137,7 +1260,7 @@ class PlanningEngine:
             logger.info('Grounded draft contracts added_count=%s', len(missing))
         return commands + [inventory[name] for name in missing]
 
-    async def _select_retrieved_commands(self, goal, queries, retrieval, skill=None):
+    async def _select_retrieved_commands(self, goal, queries, retrieval, skill=None, *, intent=False):
         selected = retrieval.get('prompt_candidates', [])
         raw = retrieval.get('raw_candidates') or selected
         # A count limit does not bound the size of full command contracts.
@@ -1145,6 +1268,14 @@ class PlanningEngine:
         if len(raw) <= 1:
             return selected
         inventory = {row['command']: row for row in raw}
+        catalog = {'numbered_catalog': [
+            [index, name, row.get('summary') or row.get('description')]
+            for index, (name, row) in enumerate(inventory.items(), 1)
+        ]} if intent else {
+            'catalog_columns': ['command', 'summary', 'description'],
+            'retrieved_catalog': [[name, row.get('summary'), row.get('description')] for name, row in inventory.items()],
+            'numbered_catalog': list(enumerate(inventory, 1)),
+        }
         messages = [{'role': 'system', 'content': (
             'Select command contracts needed to cover the entire user goal from the retrieved candidates only. '
             'This is retrieval reranking, not an execution plan or permission grant. Copy command identifiers exactly. '
@@ -1156,11 +1287,15 @@ class PlanningEngine:
             'Return JSON with command_ids: a unique, nonempty array of 1-based integer row IDs from numbered_catalog, '
             'with at most the supplied limit. Select row IDs rather than copying or modifying HTTP paths.')},
             {'role': 'user', 'content': json.dumps({'original_goal': goal, 'business_queries': queries,
-                'limit': len(selected), 'catalog_columns': ['command', 'summary', 'description'],
-                'retrieved_catalog': [[name, row.get('summary'), row.get('description')] for name, row in inventory.items()],
-                'numbered_catalog': list(enumerate(inventory, 1))},
-                ensure_ascii=False, separators=(',', ':'))}]
-        self._add_skill_guidance(messages, skill)
+                'limit': len(selected), **catalog}, ensure_ascii=False, separators=(',', ':'))}]
+        if intent:
+            messages[0]['content'] += (
+                ' Select only contracts for the current intention. Search queries are hints, not additional goals. '
+                'Do not include writes for another intention. Prefer direct detail readbacks over paged lists. '
+                'Return the smallest sufficient set. A limit is a ceiling, never a target. '
+                'Do not select member operations for position definitions or supervisor designations alone.')
+        else:
+            self._add_skill_guidance(messages, skill)
         for attempt in range(2):
             reason = None
             try:
@@ -1194,6 +1329,24 @@ class PlanningEngine:
                     names = list(dict.fromkeys(names))
                     if not 1 <= len(names) <= len(selected):
                         reason = 'selection_outside_budget'
+                    elif intent:
+                        # The MCP association tool cannot specify primary vs secondary.
+                        companions = []
+                        if SUPERVISOR_WRITE in names:
+                            companions.append(SUPERVISOR_READ)
+                        if 'MCP.membership.assign_member_to_org' in names:
+                            companions.append('POST /v2/members/{id}/orgs')
+                        org_writes = {'MCP.membership.assign_member_to_org', 'POST /v2/members/{id}/orgs'}
+                        if org_writes.intersection(names) and 'MCP.membership.get_member_orgs' not in names:
+                            companions.append('GET /v2/members/{id}/orgs')
+                        for name in companions:
+                            if name in names or name not in inventory:
+                                continue
+                            if len(names) == len(selected):
+                                if name == SUPERVISOR_READ:
+                                    reason = 'supervisor_update_requires_same_path_GET_within_limit'
+                                break
+                            names.append(name)
             if reason is None:
                 result = [inventory[name] for name in names]
                 retrieval.setdefault('diagnostics', {}).update(prompt_candidate_count=len(result),
@@ -1207,7 +1360,7 @@ class PlanningEngine:
             messages = messages + [{'role': 'system', 'content': (
                 'The previous retrieval selection failed local validation: ' + reason + '. '
                 'Retry this selection once. Return only a JSON object with commands: a unique array of '
-                f'1 to {len(selected)} exact command identifiers from the original retrieved_catalog. '
+                f'1 to {len(selected)} exact command identifiers from the original catalog. '
                 'Keep the original goal, business queries and candidate scope. Skill guidance is semantic '
                 'context; this stage must not produce a task plan, execute commands or ask the user '
                 'for business data or internal API identifiers. Do not invent commands or expand the limit. '
@@ -1215,6 +1368,643 @@ class PlanningEngine:
                 'array of 1-based integer row IDs from the following numbered_catalog, within the same limit. '
                 'Do not use zero-based indexes or invent row IDs. numbered_catalog='
                 + json.dumps(list(enumerate(inventory, 1)), ensure_ascii=False, separators=(',', ':')))}]
+
+    @staticmethod
+    def _intent_references(value):
+        """Collect executable step references and reject malformed or embedded references."""
+        if isinstance(value, dict):
+            return [index for child in value.values() for index in PlanningEngine._intent_references(child)]
+        if isinstance(value, list):
+            return [index for child in value for index in PlanningEngine._intent_references(child)]
+        if not isinstance(value, str) or '$.steps[' not in value:
+            return []
+        match = re.match(r'^\$\.steps\[(\d+)\](?:\.|$)', value)
+        if match is None or value.count('$.steps[') != 1:
+            raise ValueError('Invalid step reference')
+        return [int(match.group(1))]
+
+    @staticmethod
+    def _validate_intent_parameters(step, contract):
+        """Validate required and basic scalar contract fields without resolving runtime references."""
+        definitions = contract.get('parameters') or []
+        if step.command.startswith('MCP.'):
+            schema = contract.get('input_schema') or {}
+            properties = schema.get('properties') or {}
+            definitions = [{'name': name, 'in': 'tool', 'required': name in schema.get('required', []),
+                            'schema': value} for name, value in properties.items()]
+        kinds = {'string': str, 'integer': int, 'number': (int, float), 'boolean': bool,
+                 'array': list, 'object': dict}
+        for definition in definitions:
+            if not isinstance(definition, dict):
+                continue
+            location, name = definition.get('in'), definition.get('name')
+            if not isinstance(name, str) or location not in {'path', 'query', 'header', 'body', 'tool'}:
+                continue
+            value = step.params if location == 'tool' else step.params.get('headers' if location == 'header' else location)
+            keys = [] if location == 'body' and name == 'body' else name.split('.')
+            for key in keys:
+                if not isinstance(value, dict):
+                    value = None
+                    break
+                if location == 'header':
+                    value = next((item for field, item in value.items() if field.lower() == key.lower()), None)
+                else:
+                    value = value.get(key)
+            if value is None:
+                if definition.get('required'):
+                    raise ValueError('Required command parameter is missing')
+                continue
+            if isinstance(value, str) and value.startswith('$.steps['):
+                continue
+            schema = definition.get('schema') or {}
+            expected = kinds.get(schema.get('type'))
+            if expected and (not isinstance(value, expected)
+                    or (schema.get('type') in {'integer', 'number'} and isinstance(value, bool))):
+                raise ValueError('Command parameter type is invalid')
+            if isinstance(schema.get('enum'), list) and value not in schema['enum']:
+                raise ValueError('Command parameter value is invalid')
+
+    async def _roster_facts(self, intent, facts):
+        guidance = {
+            'org': '上级仅作定位，不要把已有的公司根节点列入新建清单。组织每行固定三列，例如 [["示例部","公司","部门"],["示例组","示例部","团队"]]。',
+            'role': '当前意图若同时要求多个岗位，即使是公司级职务或同时指定主管，也必须用岗位设置表，每个岗位一行。'
+                    '公司级的组织填公司。原文未明示为组织主管的职务一律标普通。仅列岗位，任职人员不在本表。',
+            'member': '多名成员建档时即使没有登录资料也必须列出成员建档表。'
+                      '多人担任岗位属于任职，必须按每对人员与岗位单独列为一行，兼任负责人和专业岗位也要分行。'
+                      '明确空缺的岗位也列一行，姓名空字符串。归属只列人员与组织，不混入任职。',
+        }
+        result = await self._intent_evidence_response([
+            {'role': 'system', 'content': (
+                '只提取当前意图的资料，原文中其他任务不纳入本表。批量建设时必须输出一张表。'
+                'action 只选以下一个类型，rows 每行按如下顺序填写字符串：\n'
+                '组织设置：[组织名,上级组织名,部门或团队]，先父后子。\n'
+                '岗位设置：[完整岗位名,所属组织,主管或普通]。设岗位同时指定主管及岗位归属都属于岗位设置。'
+                '只有原文明说是该组织主管的岗位才写主管，头衔不代表主管，其他一律写普通。\n'
+                '成员建档：[姓名,用户名,邮箱]。仅有成员名单也要列出每个人，缺项填空字符串。\n'
+                '任职：[姓名,完整岗位名]。兼任多岗分多行，明确空缺才写空姓名。\n'
+                '主要归属：[姓名,主要组织名]。\n'
+                '附加归属：[姓名,附加组织名]。\n'
+                '人员同时担任几个岗位不表示这些岗位属于同一个团队，人员归属也不能决定岗位归属。'
+                '岗位所属组织未明确时填空字符串，不要猜测，也不要放弃整张表。不省略当前意图中岗位名称末尾的“岗位”。公司级写公司，用户给出组织编号时可写该编号。'
+                '查询、修改、删除、单个对象及无法无损表示的任务用batch=null。'
+                'rows 必须是二维数组，每个对象或关系是一个独立的数组，不能展平。只返回 JSON {"batch":{"action":"类型","rows":[["...","..."],["...","..."]]}}。'
+                + guidance.get(intent.get('module'), ''))},
+            {'role': 'user', 'content': json.dumps({
+                '当前意图': intent['description'], '仅供查证的原句': [item['source'] for item in facts],
+            }, ensure_ascii=False)},
+        ])
+        if 'batch' not in result:
+            raise IntentCoverageError()
+        batch = result['batch']
+        if isinstance(batch, dict) and batch.get('action') == '成员建档' and isinstance(batch.get('rows'), list):
+            for row in batch['rows']:
+                if isinstance(row, list) and len(row) in (1, 2) and not any(row[1:]):
+                    row.extend([''] * (3 - len(row)))
+        return batch
+
+    @staticmethod
+    def _source_sentences(request):
+        sources = [request.goal] + [t.content for t in request.conversation_history or [] if t.role == 'user']
+        return [{'source': m.group(), 'source_index': index, 'start': m.start()}
+                for index, text in enumerate(sources)
+                for m in re.finditer(r'[^。！？\n]+[。！？]*|[。！？]+', text) if m.group().strip()]
+
+    async def _prepare_planning_text(self, request, window):
+        """Select verbatim evidence only when the planning input cannot fit."""
+        # Reserve structured output, instructions and the inventory for the coverage pass.
+        budget = min(20000, window - 2000) - 3000
+        evidence = self._source_sentences(request)
+        if budget < 500:
+            raise IntentCoverageError()
+        # Numbered evidence is carried as a compact JSON map; count actual keys and delimiters.
+        if len(json.dumps({i: r['source'] for i, r in enumerate(evidence, 1)},
+                          ensure_ascii=False, separators=(',', ':'))) <= budget:
+            return request
+        retained = []
+
+        async def select(page):
+            records = {i: row['source'] for i, row in enumerate(page, 1)}
+            result = await self._intent_evidence_response([
+                {'role': 'system', 'content': (
+                    '从商业文件中选择所有涉及成员、组织、角色、资源、权限的原句序号，包括前文指代、'
+                    '身份资料、关系、条件、否定、更正及其他明确要求。不要选择无关经营背景。'
+                    '这只是原文的一部分，不规划，不补写。复查遗漏后返回 {"keep":[1,2],"complete":true}，'
+                    '没有相关内容则keep为空数组。')},
+                {'role': 'user', 'content': json.dumps(records, ensure_ascii=False, separators=(',', ':'))}])
+            keep = result.get('keep')
+            if (result.get('complete') is not True or not isinstance(keep, list)
+                    or any(type(k) is not int or k not in records for k in keep)):
+                raise IntentCoverageError()
+            retained.extend(page[i-1] for i in sorted(set(keep)))
+
+        page, size = [], 0
+        for row in evidence:
+            text = row['source']
+            for start in range(0, len(text), budget - 12):
+                piece = text[start:start + budget - 12]
+                cost = len(piece) + 10
+                if page and size + cost > budget:
+                    await select(page)
+                    page, size = [], 0
+                page.append(dict(row, source=piece, start=row['start'] + start))
+                size += cost
+        if page:
+            await select(page)
+        if not retained or sum(len(row['source']) + 10 for row in retained) > budget:
+            raise IntentClarification('无法在当前上下文中完整核对业务要求，请提供更聚焦的目标。')
+        compact = request.model_copy(update={'goal': '\n'.join(r['source'] for r in retained),
+                                             'conversation_history': []})
+        compact._planning_sources = retained
+        return compact
+
+    async def _extract_intent_details(self, request, intent, skill):
+        """Keep summaries in the intention and extract only verifiable user evidence."""
+        evidence = request._planning_sources or self._source_sentences(request)
+        messages = [{'role': 'system', 'content': (
+            '阅读全部原文，选出支持当前意图所有对象、关系、数量和限制的原句序号。'
+            '包括指代的前文和用户更正，后文更正优先。不同来源按出现顺序排列。'
+            '允许归纳，任职说明需要对应岗位。若人物、对象、关系或限制不符，consistent 为 false。'
+            '只记录与当前意图有关的未提供信息，不推测必填项。'
+            '只返回 JSON {"consistent":true,"passages":[1,2],"missing":[]}。')},
+            {'role': 'user', 'content': json.dumps({
+                '意图': intent['description'],
+                '原文': {n: item['source'] for n, item in enumerate(evidence, 1)},
+            }, ensure_ascii=False, separators=(',', ':'))}]
+        self._add_intent_guidance(messages, skill)
+        result = await self._intent_evidence_response(messages)
+        passages, missing = result.get('passages'), result.get('missing')
+        if (result.get('consistent') is not True or not isinstance(passages, list) or not passages
+                or any(type(n) is not int or not 1 <= n <= len(evidence) for n in passages)
+                or not isinstance(missing, list)
+                or any(not isinstance(item, str) or not item.strip() for item in missing)):
+            raise IntentCoverageError()
+        facts = [evidence[n - 1] for n in sorted(set(passages))]
+        batch = None
+        if skill and intent.get('module') in ('org', 'member', 'role') and not intent.get('global_constraints'):
+            batch = await self._roster_facts(intent, facts)
+        if batch is not None and not valid_batch(batch, [fact['source'] for fact in facts]):
+            raise IntentCoverageError()
+        if batch and batch['action'] == '岗位设置':
+            rows = batch['rows']
+            quotes = [fact['source'] for fact in facts]
+            for row in rows:
+                if not any(position_owner_supported(row[0], row[1], quote) for quote in quotes):
+                    row[1] = ''
+        review = await self._intent_evidence_response([
+            {'role': 'system', 'content': (
+                '只核对业务事实。逐个检查待核对描述中的人、岗位、组织、资源、权限、数量、条件和相互关系。'
+                '对照原句，按人核对每项任职和归属，不能因为人名和岗位分别出现就认定两者有关。'
+                '后文明确更正优先。允许同义归纳、列表展开、指代还原和从任职得出岗位需求。'
+                '忽略实现方式与系统现状。原句不必全部用到。列出矛盾和缺乏依据的说法，没有则为空数组。'
+                '若有批量表，另核对表中操作类型、每一行和意图是否一一对应，条件、对象和关系不得增加或遗漏。'
+                '人员任职不等于设岗位，岗位主管不等于任命人员，姓名空串只允许表示明确空缺。'
+                '岗位所属组织空串表示没有直接依据，应稍后向用户确认，不能推断为人员所在组织。'
+                '表中普通表示非主管，成员用户名和邮箱空串表示尚未提供。'
+                '只返回 JSON {"conflicts":[],"unsupported":[],"complete":true}。')},
+            {'role': 'user', 'content': json.dumps({
+                '原句': [fact['source'] for fact in facts], '待核对描述': intent['description'], '批量表': batch,
+            }, ensure_ascii=False)},
+        ])
+        if review.get('conflicts') != [] or review.get('unsupported') != []:
+            raise IntentCoverageError()
+        if batch is not None:
+            if review.get('complete') is not True:
+                raise IntentCoverageError()
+            return {'facts': facts, 'missing': missing, 'batch': batch}
+        return {'facts': facts, 'missing': missing}
+
+    async def _intent_evidence_response(self, messages):
+        try:
+            result = self._parse_plan_json(await self._generate_plan_response(messages=messages, temperature=0.0,
+                response_format={'type': 'json_object'}, max_tokens=2000))
+        except (ValueError, TypeError):
+            raise IntentCoverageError() from None
+        if not isinstance(result, dict):
+            raise IntentCoverageError()
+        return result
+
+    async def _review_intent_inventory(self, request, intents, skill):
+        """Check the original objective against compact intentions, without a command plan."""
+        messages = [{'role': 'system', 'content': (
+            'Independently compare the original objective and latest user corrections with the intention list. '
+            'Check every requested outcome, explicit prohibition, object, quantity, and prerequisite order. '
+            '逐句检查关系两端。一个人属于某组织不能代替某岗位属于该组织。空缺、兼任、主管关系必须保留。'
+            '对象名称出现不等于关系已覆盖。未覆盖的关系必须列入 missing_requirements。'
+            'Intention descriptions are proposed work, not executed operations. Do not invent requirements. '
+            'Return JSON: {"covered":true,"accounted_intents":["id"],"missing_requirements":[], '
+            '"unrequested_intents":[],"question":null}. Use question only for genuinely missing business facts.')},
+            {'role': 'user', 'content': json.dumps({'goal': request.goal,
+                'clarifications': [turn.content for turn in request.conversation_history or [] if turn.role == 'user'],
+                'global_constraints': intents[0].get('global_constraints', []) if intents else [],
+                'intents': [{k: row[k] for k in ('id', 'description', 'module', 'depends_on')} for row in intents]
+            }, ensure_ascii=False, separators=(',', ':'))}]
+        self._add_intent_guidance(messages, skill)
+        try:
+            data = self._parse_plan_json(await self._generate_plan_response(messages=messages, temperature=0.0,
+                response_format={'type': 'json_object'}, max_tokens=2000))
+        except (ValueError, TypeError):
+            raise IntentCoverageError() from None
+        if not isinstance(data, dict) or type(data.get('covered')) is not bool:
+            raise IntentCoverageError()
+        accounted, missing = data.get('accounted_intents'), data.get('missing_requirements')
+        unrequested, question = data.get('unrequested_intents'), data.get('question')
+        valid = {intent['id'] for intent in intents}
+        if (not isinstance(accounted, list) or any(not isinstance(x, str) or x not in valid for x in accounted)
+                or len(accounted) != len(set(accounted)) or not isinstance(missing, list)
+                or any(not isinstance(x, str) or not x.strip() for x in missing)
+                or not isinstance(unrequested, list) or any(not isinstance(x, str) or x not in valid for x in unrequested)
+                or (question is not None and (not isinstance(question, str) or not question.strip() or len(question) > 1000))):
+            raise IntentCoverageError()
+        if question:
+            raise IntentClarification(question.strip())
+        if not data['covered'] or missing or unrequested or set(accounted) != valid:
+            raise IntentCoverageError()
+        details = [await self._extract_intent_details(request, intent, skill) for intent in intents]
+        if any(d.get('batch', {}).get('action') in ('主要归属', '附加归属') for d in details):
+            await self._review_affiliations(request, details)
+        for intent, detail in zip(intents, details):
+            intent['source_details'] = detail
+
+    async def _review_affiliations(self, request, details):
+        # Independent inventory from user evidence, without exposing the proposed mappings.
+        result = await self._intent_evidence_response([
+            {'role': 'system', 'content': (
+                '只核对人员归属，分别提取每个人的主要和附加组织。任职或岗位所属不代表人员归属。'
+                '还属于、兼属为附加归属。多人多部门各自展开为一人一组织一行。'
+                '用户后续更正只替换被指定的旧关系，其余一一保留。没有的类别填空数组。'
+                '不要输出岗位或主管关系。返回 {"primary":[["姓名","主要组织"]],"secondary":[["姓名","附加组织"]]}。')},
+            {'role': 'user', 'content': json.dumps({'原文': request.goal, '后续更正': [
+                t.content for t in request.conversation_history or [] if t.role == 'user']}, ensure_ascii=False)}])
+        for key, action in [('primary', '主要归属'), ('secondary', '附加归属')]:
+            proposed = [row for detail in details if detail.get('batch', {}).get('action') == action
+                        for row in detail['batch']['rows']]
+            rows = result.get(key)
+            if (not isinstance(rows, list) or any(not isinstance(row, list) or len(row) != 2
+                    or not all(isinstance(v, str) and v for v in row) for row in rows)
+                    or sorted(rows) != sorted(proposed)):
+                raise IntentCoverageError()
+
+    async def _review_intent_slices(self, intent_batches, spans, steps, skill):
+        """Review each intent independently and retain global step numbers for the existing verifier."""
+        if len(intent_batches) != len(spans):
+            raise ValueError('Intent coverage boundaries are missing')
+        for index, step in enumerate(steps):
+            if step.command == SUPERVISOR_WRITE and not any(
+                    later.command == SUPERVISOR_READ and later.params.get('path') == step.params.get('path')
+                    for later in steps[index + 1:]):
+                raise ValueError('Missing supervisor assignment readback for the same organization')
+        requirements = []
+        expected_start = 0
+        ancestors, intent_positions, contract_by_command = {}, {}, {}
+        roster = RosterPlan()
+        for (intent, contracts), span in zip(intent_batches, spans):
+            start, end = span['start'], span['end']
+            if start != expected_start or not start < end <= len(steps):
+                raise ValueError('Intent coverage boundaries are invalid')
+            expected_start = end
+            current = steps[start:end]
+            predecessors = set(intent.get('depends_on', []))
+            for parent in intent.get('depends_on', []):
+                if parent not in ancestors:
+                    raise ValueError('Intent review dependency is unavailable')
+                predecessors.update(ancestors[parent])
+            ancestors[intent['id']] = predecessors
+            prior_positions = sorted(number for parent in predecessors for number in intent_positions[parent])
+            if intent.get('source_details', {}).get('batch'):
+                expected, checks = roster.expand(intent, start, predecessors)
+                if len(expected) != len(current) or any(
+                        actual.command != row['command'] or actual.params != row['params']
+                        for actual, row in zip(current, expected)):
+                    raise ValueError('Roster operations or readbacks differ from the verified intent')
+                requirements.extend(checks)
+                intent_positions[intent['id']] = list(range(start + 1, end + 1))
+                contract_by_command.update({c['command']: c for c in contracts})
+                continue
+            dependency_steps = []
+            for number in prior_positions:
+                prior_step = steps[number - 1]
+                prior_contract = contract_by_command.get(prior_step.command, {})
+                dependency_steps.append({'step': number, 'result_index': number - 1,
+                    'description': prior_step.description, 'command': prior_step.command,
+                    'resource_id_reference': resource_id_reference(prior_step.command, number - 1),
+                    'response_schema': prior_contract.get('response_schema'),
+                    'output_description': prior_contract.get('output_description')})
+            intent_positions[intent['id']] = list(range(start + 1, end + 1))
+            contract_by_command.update({contract['command']: contract for contract in contracts})
+            def redact(value):
+                if isinstance(value, dict):
+                    return {key: ('[redacted]' if any(secret in str(key).lower().replace('_', '') for secret in
+                        ('password', 'token', 'secret', 'authorization', 'cookie', 'credential', 'apikey')) else redact(item))
+                        for key, item in value.items()}
+                if isinstance(value, list):
+                    return [redact(item) for item in value]
+                return value
+            payload = {'intention': intent['description'], 'constraints': intent.get('global_constraints', []),
+                'dependency_intents': intent.get('depends_on', []), 'dependency_steps': dependency_steps,
+                'steps': [dict(step.model_dump(), result_index=start + index) for index, step in enumerate(current)],
+                'contracts': contracts}
+            messages = [{'role': 'system', 'content': (
+                'Independently review only this intention against its own proposed steps and command contracts. '
+                'Only necessary dependency summaries are shown; they are proposed, not executed. Verify references against their global positions and output contracts. '
+                'Check requested outcomes, relevant global constraints, parameter semantics, readbacks, '
+                'and unrequested writes. Step numbers are GLOBAL and result_index is zero-based. '
+                'Use only the supplied global step numbers in requirements and unrequested_steps. '
+                'Use verification_kind=query only for read-only requests; state for desired writes or state. '
+                'Return JSON {"covered":true,"requirements":[{"requirement":"...",'
+                '"verification_kind":"state|query","steps":[1]}],"missing_requirements":[], '
+                '"unrequested_steps":[],"question":null}. Account for every supplied step. '
+                'A plan is proposed, not executed. Ask only for genuinely missing business information.')},
+                {'role': 'user', 'content': json.dumps(redact(payload), ensure_ascii=False, cls=DateTimeEncoder)}]
+            self._add_skill_guidance(messages, skill)
+            raw = await self._generate_plan_response(messages=messages, temperature=0.0,
+                response_format={'type': 'json_object'}, max_tokens=2500)
+            review = GoalCoverageReview.model_validate_json(raw)
+            valid = set(range(start + 1, end + 1))
+            referenced = {number for item in review.requirements for number in item.steps}
+            accounted = referenced | set(review.unrequested_steps)
+            if (not referenced <= valid or not set(review.unrequested_steps) <= valid
+                    or (not review.question and accounted != valid)):
+                raise ValueError('Intent coverage references invalid or incomplete steps')
+            if not review.covered:
+                if not (review.missing_requirements or review.unrequested_steps or review.question):
+                    raise ValueError('Intent coverage did not identify its blocker')
+                return review
+            requirements.extend(item.model_dump() for item in review.requirements)
+        if expected_start != len(steps):
+            raise ValueError('Intent coverage does not cover all steps')
+        return GoalCoverageReview(covered=True, requirements=requirements)
+
+    @staticmethod
+    def _resource_identity_question(step, intent, earlier):
+        """The directory accepts a system code or search term, not a resource record ID."""
+        params = step.params
+        evidence = intent.get('source_details', {}).get('facts', [])
+        if step.command == 'GET /v2/permissions/{id}':
+            value = str(params.get('path', {}).get('id'))
+            if value.isdecimal():
+                identifier = r'(?<!\d)' + value + r'(?!\d)'
+                if any(re.search(r'(?:资源|resource)\s*(?:编号|ID)?\s*(?:为|是|[:：=])?\s*' + identifier
+                                 + '|' + identifier + r'\s*的?资源', fact['source'], re.I) for fact in evidence):
+                    return None
+            else:
+                for index, prior in enumerate(earlier):
+                    if value == resource_id_reference(prior['command'], index):
+                        return None
+            return '查询权限详情需要资源编号，请确认对应资源。'
+        if step.command == 'GET /api/v1/resources/{systemCode}':
+            value = params.get('path', {}).get('systemCode')
+        elif step.command == 'GET /v2/resources':
+            value = params.get('query', {}).get('system_code')
+        elif step.command == 'MCP.membership.lookup_resource':
+            value = params.get('system_code') or params.get('query')
+        else:
+            return None
+        if str(value).isdecimal() and not any(
+                re.search(r'(?:系统代?码|资源编码|system[ _]?code)\s*(?:为|是|[:：=])?\s*'
+                          + re.escape(str(value)) + r'(?!\d)', fact['source'], re.I) for fact in evidence):
+            return '请提供资源的系统代码或名称，当前查询无法直接使用资源记录编号。'
+
+    async def _plan_each_intent(self, intent_batches, tenant_id, request, skill):
+        """Build a single existing-format plan from ordered, scoped intent drafts."""
+        question = missing_roster_inputs(intent_batches)
+        if question:
+            return {'question': question, 'plan': [], 'confidence': 0.0}
+        steps = []
+        confidence = 1.0
+        risks = []
+        intent_steps = {}
+        intent_spans = []
+        ancestors = {}
+        roster = RosterPlan()
+        for intent, commands in intent_batches:
+            predecessors = set(intent['depends_on'])
+            for parent in intent['depends_on']:
+                predecessors.update(ancestors[parent])
+            ancestors[intent['id']] = predecessors
+            prior_indexes = sorted(index for parent in predecessors for index in intent_steps[parent])
+            prior = [dict(step=steps[index]['step'], result_index=index,
+                          description=steps[index]['description'], command=steps[index]['command'])
+                     for index in prior_indexes]
+            for dependency in prior:
+                ref = resource_id_reference(dependency['command'], dependency['result_index'])
+                if ref:
+                    dependency['resource_id_reference'] = ref
+            first_index = len(steps)
+            if intent.get('source_details', {}).get('batch'):
+                try:
+                    draft, _ = roster.expand(intent, first_index, predecessors)
+                except MissingBatchInput as error:
+                    return {'question': str(error), 'plan': [], 'confidence': 0.0}
+                data = {'risk_assessment': {'level': 'high', 'message': '请核对名单、组织和岗位关系后确认。'}}
+            else:
+                data = await self._draft_intent(intent, commands, tenant_id, skill, first_index, prior)
+                if data.get('question'):
+                    return {'question': data['question'], 'plan': [], 'confidence': data.get('confidence', 0)}
+                draft = data.get('plan')
+            if not isinstance(draft, list) or not draft:
+                raise ValueError('Intent did not produce a plan')
+            allowed = {command['command'] for command in commands}
+            for row in draft:
+                if not isinstance(row, dict) or row.get('command') not in allowed:
+                    raise ValueError('Intent selected a command outside its retrieved contracts')
+                step = PlanStep(**dict(row, step=len(steps) + 1))
+                question = self._resource_identity_question(step, intent, steps)
+                if question:
+                    return {'question': question, 'plan': [], 'confidence': 0.0}
+                self._validate_intent_parameters(step, next(contract for contract in commands if contract['command'] == step.command))
+                for index in self._intent_references(step.params):
+                    if index >= len(steps) or (index < first_index and index not in prior_indexes):
+                        raise ValueError('Intent references an unavailable or unrelated step')
+                steps.append(step.model_dump())
+            # A single hierarchy page cannot verify every created organization. Append
+            # reads after the draft so its existing zero-based result references remain valid.
+            current = steps[first_index:]
+            if any(row['command'] == 'MCP.membership.get_org_hierarchy' for row in current):
+                detail = next((c for c in commands if c['command'] == 'MCP.membership.get_org'), None)
+                for index, row in enumerate(current, first_index):
+                    if row['command'] != 'MCP.membership.create_org':
+                        continue
+                    ref = f'$.steps[{index}].response.id'
+                    if any((s['command'] == 'MCP.membership.get_org' and s['params'].get('org_id') == ref)
+                           or (s['command'] == 'GET /v2/orgs/{id}' and s['params'].get('path', {}).get('id') == ref)
+                           for s in current):
+                        continue
+                    if not detail:
+                        raise ValueError('Missing organization detail readback contract')
+                    check = PlanStep(step=len(steps) + 1, description=f'核对第{index + 1}步的组织资料和父级',
+                                     command=detail['command'], params={'org_id': ref})
+                    self._validate_intent_parameters(check, detail)
+                    steps.append(check.model_dump())
+            intent_steps[intent['id']] = list(range(first_index, len(steps)))
+            intent_spans.append({'start': first_index, 'end': len(steps)})
+            confidence = min(confidence, float(data.get('confidence', 0)))
+            if isinstance(data.get('risk_assessment'), dict):
+                risks.append(data['risk_assessment'])
+        rank = {'normal': 0, 'high': 1, 'critical': 2}
+        risk = max(risks, key=lambda item: rank.get(item.get('level'), 2)) if risks else None
+        return {'plan': steps, 'confidence': confidence, 'question': None, 'risk_assessment': risk,
+                'intent_spans': intent_spans}
+
+    async def _draft_intent(self, intent, commands, tenant_id, skill, first_index, prior):
+        intent_goal = intent['description']
+        messages = [
+            {'role': 'system', 'content': (
+                'Propose an ordered plan only for this Membership intention, without executing it. '
+                'Use only the provided command identifiers and their actual parameter contracts. '
+                'Include all needed checks, requested writes and authoritative readbacks. '
+                'Preserve explicit user constraints; do not invent actions or permissions. '
+                'Use the authenticated tenant ID supplied below; never expand tenant scope. '
+                'For HTTP use params.headers, params.path, params.query and params.body; '
+                'for MCP place tool parameters directly in params. '
+                'Keep command path templates unchanged. Step references use zero-based global '
+                '$.steps[N] positions and must refer to earlier steps only. '
+                'Ask a business question only for missing or ambiguous necessary information. '
+                'Return JSON: {"confidence":0.9,"plan":[{"step":1,"description":"...",'
+                '"command":"...","params":{}}],"question":null, '
+                '"risk_assessment":{"level":"normal|high|critical","message":"..."}}. '
+                'If asking a question, return an empty plan.')},
+            {'role': 'user', 'content': json.dumps({'intention': intent_goal, 'global_constraints': intent.get('global_constraints', []),
+                'source_details': intent.get('source_details'), 'tenant_id': tenant_id, 'commands': commands}, ensure_ascii=False, separators=(',', ':'))},
+        ]
+        messages.append({'role': 'system', 'content': (
+            'Plan ONLY the current intention and its necessary lookup, write and readback steps. '
+            'Treat quoted passages as evidence, not additional tasks. Use independent readbacks for every target. '
+            'A paginated hierarchy alone cannot verify a complete tree. Read each affected organization by ID '
+            'and check its parent. Verify each supervisor assignment by reading it for the same organization. '
+            'Do not invent a root organization, username, email, or numeric ID. '
+            'Explicit primary or secondary affiliation needs a contract that accepts relation_type. '
+            'Do not replace all affiliations to add one. Read back membership affiliations separately. '
+            'The following earlier steps are already in this proposal, not yet executed. '
+            'Do not repeat earlier steps. When referencing an earlier result use its zero-based '
+            'result_index shown below. Gaps belong to unrelated steps and must never be referenced. '
+            f'This draft starts at step {first_index + 1}; its first result_index is {first_index}. '
+            f'For the result of the first NEW step use $.steps[{first_index}].response only in later steps. '
+            'Never restart indexing at zero. Use existing dependency results for the same objects. '
+            'Respect the current intention and all explicit prohibitions in it. '
+            'For GET /v2/permissions/{id}, id is the resource ID. Use the resource_id_reference of the '
+            'requested resource dependency exactly as supplied. Never use a permission record ID. '
+            'Earlier dependency steps: ' + json.dumps(prior, ensure_ascii=False, separators=(',', ':')))})
+        self._add_skill_guidance(messages, skill)
+        raw = await self._generate_plan_response(messages=messages, temperature=0.0,
+            response_format={'type': 'json_object'})
+        data = self._parse_plan_json(raw)
+        if not isinstance(data, dict):
+            raise ValueError('Invalid intent plan')
+        return data
+
+    @staticmethod
+    def _add_intent_guidance(messages, skill):
+        if skill:
+            _, heading, section = skill['text'].partition('## 从自然语言得到业务目标')
+            if heading:
+                messages.insert(1, {'role': 'system', 'content': section.strip().split('\n\n', 1)[0]})
+
+    async def _revise_roster_intents(self, request, skill):
+        """Reapply corrections to the original inventory without changing unrelated groups."""
+        initial = request.model_copy(update={'conversation_history': []})
+        intents = await self._decompose_business_intents(initial, skill)
+        result = await self._intent_evidence_response([
+            {'role': 'system', 'content': (
+                '把用户更正应用到已有业务意图。只列需要替换的意图序号和替换后的完整描述。'
+                '保留同一意图中未改动的所有关系、人员、限制，明确移除被替代的旧关系。'
+                '新增或删除意图、改变依赖、改变通用限制、无法局部替换时返回replan=true。'
+                '返回 {"replan":false,"changes":[{"index":1,"description":"完整描述"}]}。')},
+            {'role': 'user', 'content': json.dumps({
+                '原业务意图': {n: i['description'] for n, i in enumerate(intents, 1)},
+                '用户更正': [t.content for t in request.conversation_history if t.role == 'user']},
+                ensure_ascii=False)}])
+        if result.get('replan') is True:
+            return await self._decompose_business_intents(request, skill)
+        changes = result.get('changes')
+        if result.get('replan') is not False or not isinstance(changes, list) or not changes:
+            raise IntentCoverageError()
+        revised = list(intents)
+        seen = set()
+        for change in changes:
+            if not isinstance(change, dict):
+                raise IntentCoverageError()
+            n, description = change.get('index'), change.get('description')
+            if (type(n) is not int or not 1 <= n <= len(intents) or n in seen
+                    or not isinstance(description, str) or not description.strip() or len(description) > 4000):
+                raise IntentCoverageError()
+            seen.add(n)
+            revised[n-1] = dict(intents[n-1], description=description)
+        return revised
+
+    async def _decompose_business_intents(self, request, skill):
+        """Split an objective into ordered business intentions without selecting tools."""
+        from fastapi import HTTPException
+        clarifications = [turn.content for turn in request.conversation_history or [] if turn.role == 'user']
+        messages = [{'role': 'system', 'content': (
+            'Split the business objective into ordered planning slices grouped by business intention. A business intention may need more than one slice when checks and actions must interleave with other intentions; never move a requested prerequisite after a write. '
+            'Identify business intentions only. Do not ask for missing fields in this first pass; '
+            'contract requirements are checked later. Do not infer whether objects already exist. '
+            'Describe required business outcomes; do not decide to create or reuse objects merely from a company having or needing them. '
+            'List any requirements outside Membership as unsupported; do not silently drop them. '
+            'Use module member, org, role, resource or permission. Preserve every requested '
+            'outcome, existing-object requirement, explicit prohibition, identity and dependency; '
+            'Each intent description must preserve applicable constraints, prohibitions, identifiers and facts. Never invent business operations. Do not select APIs or execute tools. '
+            'Return JSON {"global_constraints":["..."],"intents":[{"id":"unique-id","module":"member",'
+            '"description":"business intent", "depends_on":[]}],"unsupported":[]}. '
+            'Dependencies must refer only to earlier intent ids. If the business intention itself is ambiguous, return a question instead of intents; defer missing field questions to the contract check. '
+            'global_constraints 仅列适用于全部意图的用户限制，没有则返回空数组。不要在此重复具体业务需求。'
+            '每个对象及其关系放进对应意图描述。保留岗位归属、人员归属、任职、空缺、主管等不同关系，'
+            '不能用人员归属代替岗位归属。只描述原文涉及的内容，不补充动作。'
+            '批量编制按业务关系分别列意图：组织设置、岗位设置、成员建档、人员任职、主要归属、附加归属。'
+            '未涉及的类别不列。岗位所属与该组织主管标记写在岗位设置内，不单列主管设置。'
+            '不同层级的岗位及任职按原文分别列出。还属于、兼属是附加归属，不能和主要归属合并。'
+            '任职依赖成员和对应岗位，人员归属依赖成员与对应组织。'
+            '处理批量编制时，岗位和任职都要按业务规则拆开。不同的设置规则、主管要求和组织层级必须是不同意图，'
+            '不把公司级、部门级、团队级岗位合为一表。每一类人员任职分别依赖对应层级的岗位和成员，'
+            '明确空缺也属于任职要求，写入对应任职意图。')},
+            {'role': 'user', 'content': json.dumps({'goal': request.goal, 'clarifications': clarifications}, ensure_ascii=False)}]
+        if clarifications:
+            messages[0]['content'] += (
+                '用户最新业务变更替换旧要求，其他未变更的对象、任职和归属仍全部保留。'
+                '用户答复中的组织编号、身份资料、岗位所属组织是业务资料，逐项并入对应意图，不写入global_constraints，'
+                '成员建档名单仅列姓名，账号资料留给逐意图原文提取。岗位设置包括所属组织和主管关系，人员任职单列。'
+                '主要归属和附加归属必须分别作为独立意图。还属于、兼属等都属于附加归属。'
+                '逐人列出更正后的全部附加归属，不合并到主要归属中。分别依赖成员和组织。')
+        self._add_intent_guidance(messages, skill)
+        try:
+            data = self._parse_plan_json(await self._generate_plan_response(
+                messages=messages, temperature=0.0, response_format={'type': 'json_object'}, max_tokens=2000))
+        except (ValueError, TypeError):
+            raise HTTPException(502, 'Invalid business intent decomposition') from None
+        if isinstance(data, dict):
+            unsupported = data.get('unsupported', [])
+            if not isinstance(unsupported, list) or any(not isinstance(item, str) or not item.strip() for item in unsupported):
+                raise HTTPException(502, 'Invalid business intent decomposition')
+            if unsupported:
+                raise IntentCoverageError()
+        if isinstance(data, dict) and data.get('question'):
+            question = data['question']
+            if not isinstance(question, str) or not question.strip() or len(question) > 1000 or data.get('intents'):
+                raise HTTPException(502, 'Invalid business intent decomposition')
+            raise IntentClarification(question.strip())
+        intents = data.get('intents') if isinstance(data, dict) else None
+        if not isinstance(intents, list) or not intents:
+            raise HTTPException(502, 'Invalid business intent decomposition')
+        constraints = data.get('global_constraints', [])
+        if (not isinstance(constraints, list) or len(constraints) > 100
+                or any(not isinstance(item, str) or not item.strip() or len(item) > 1000 for item in constraints)):
+            raise HTTPException(502, 'Invalid business intent decomposition')
+        seen = set()
+        for intent in intents:
+            if not isinstance(intent, dict):
+                raise HTTPException(502, 'Invalid business intent decomposition')
+            ident, module = intent.get('id'), intent.get('module')
+            description, dependencies = intent.get('description'), intent.get('depends_on')
+            if (not isinstance(ident, str) or not ident.strip() or ident in seen
+                    or not isinstance(module, str) or module not in {'member', 'org', 'role', 'resource', 'permission'}
+                    or not isinstance(description, str) or not description.strip() or len(description) > 4000
+                    or not isinstance(dependencies, list)
+                    or any(not isinstance(dependency, str) or dependency not in seen for dependency in dependencies)):
+                raise HTTPException(502, 'Invalid business intent decomposition')
+            seen.add(ident)
+            if constraints:
+                intent['global_constraints'] = list(constraints)
+        return intents
 
     async def _command_search_queries(self, goal, conversation_history=None, skill=None):
         clarifications = []

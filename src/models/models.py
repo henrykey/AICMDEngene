@@ -29,7 +29,8 @@ class TaskRequest(BaseModel):
     _skill_reference: Optional[Dict[str, str]] = PrivateAttr(default=None)
     _unapproved_draft: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)
     _prior_draft: Optional[Dict[str, Any]] = PrivateAttr(default=None)
-    goal: str = Field(min_length=1, max_length=16000)
+    _planning_sources: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)
+    goal: str = Field(min_length=1, max_length=128000)
     task_id: Optional[str] = Field(None, alias="taskId", pattern=r"^[0-9a-f]{32}$")
     task_revision: Optional[int] = Field(None, alias="taskRevision", ge=0)
     request_id: Optional[str] = Field(None, alias="requestId", pattern=r"^[0-9a-f]{32}$")
@@ -104,7 +105,7 @@ class GoalRequirement(BaseModel):
 
 class GoalCoverageReview(BaseModel):
     covered: bool
-    requirements: List[GoalRequirement] = Field(min_length=1, max_length=50)
+    requirements: List[GoalRequirement] = Field(min_length=1)
     missing_requirements: List[str] = Field(default_factory=list, max_length=50)
     unrequested_steps: List[int] = Field(default_factory=list, max_length=100)
     question: Optional[str] = Field(None, max_length=1000)

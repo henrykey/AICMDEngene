@@ -1,314 +1,272 @@
-# 自然语言任务规划服务 (NL-TPS) - 系统设计规范 v1.0
+# 自然语言任务规划服务 (NL-TPS) - 系统设计规范 v2.0
+
+本文件是规划器目标设计，不代表当前实现或现有 API 已具备本文所有能力。本轮只改规划，已验收的 Membership 五模块及执行、恢复、核验路径保持并复用；如发现执行合同不足须另行说明。具体的判断规则（意图拆分、存在性策略、缺失信息处理、提问口径）放在系统 Skill 中，可以不改代码地调整；本文件只规定结构、分工和不可突破的约束。与改造计划（`membership-management-assistant-renovation-plan`）冲突时，以改造计划为准。
 
 ## 1. 概述
 
 ### 1.1. 服务定位
 
-自然语言任务规划服务（Natural Language - Task Planning Service, NL-TPS）是一个独立的、AI驱动的智能中间件。其核心职责是将用户以自然语言描述的**高阶任务目标**，转换为一个由原子命令组成的、结构化的、有序的**可执行计划**。
+NL-TPS 把用户用自然语言描述的管理目标，转换为由已注册命令（HTTP 接口或 MCP 工具）组成的、可核验的**计划**。
 
-**本服务自身不执行任何命令**。它扮演“任务规划大脑”的角色，将执行的细节和控制权完全交给调用方。
+**本服务不执行任何命令。** 执行、授权检查、审计和结果核验由调用方及 Membership 的执行生命周期完成。
 
-### 1.2. 核心解决的问题
+### 1.2. 要解决的问题
 
-*   **降低人机交互门槛**：用户无需学习复杂的 API 或命令行语法，只需用自然语言描述其最终目的。
-*   **自动化复杂工作流**：将需要多个步骤、存在逻辑依赖的复杂任务，自动化地编排成机器可执行的序列。
-*   **解耦意图与执行**：将“用户想做什么”（意图）与“系统该怎么做”（执行）彻底分离，使上层业务逻辑和底层命令执行可以独立演进。
+- 降低使用门槛：用户只描述目的，不需要了解接口、参数名或 JSONPath。
+- 处理复合目标：把"在某部门建成员并分配角色"这类目标，拆成可以逐个核验的意图。
+- 把"用户想做什么"和"用哪个工具做"分开：意图由 Skill 和模型判断，工具由命令库检索和合同约束。
 
 ### 1.3. 设计原则
 
-*   **单一职责**：专注于“规划”，不参与“执行”。
-*   **无状态服务**：核心处理逻辑是无状态的，便于水平扩展。会话状态由调用方管理或通过外部缓存实现。
-*   **声明式命令**：通过外部注册的命令集（如 OpenAPI 规范）作为规划的“知识库”。
-*   **AI 驱动**：深度利用大型语言模型（LLM）的语义理解、逻辑推理和任务分解能力。
+1. **单一职责**：只负责规划，不负责执行。
+2. **先意图，后工具**：Membership 任务先拆为成员、组织、角色、资源、权限五类业务意图，再围绕当前意图检索命令；这是 Membership 的规划范围，不把其他使用者的命令能力限定为这五类。
+3. **判断与约束分离**：
+   - 判断类规则（怎样拆意图、哪些信息可以生成、哪些必须提问、同名对象如何处理）放在系统 Skill 中，并带版本号。
+   - 约束类检查（认证、租户、授权、命令合同、必填参数、引用解析、写操作确认、执行预算）只在代码中实现，Skill 不能覆盖。
+4. **能力来自权威知识**：可执行的命令来自 Membership 发布的命令库（OpenAPI 与 MCP，系统租户 0）。服务自身不硬编码能力上限；接口增加时更新命令库和 Skill，不改规划代码。
+5. **规划无状态，任务有状态**：规划函数本身无状态；任务、计划版本、步骤结果和待澄清事项持久化保存。
+6. **缺信息先澄清**：用户已明确提供或禁止的内容原样保留；必要信息不足时提出业务问题。初始密码等凭据的自动生成及安全交付仍待确认，未确认前不得实施；用户明确不设置密码时不生成、不追问。
+7. **模型由 Membership 配置**：规划使用 Membership 配置的 LLM 提供商（含本地 Ollama），本服务不硬编码具体模型或供应商。
 
 ## 2. 系统架构
 
 ```mermaid
 flowchart TD
-  subgraph ClientApp[Client Application / 调用方]
-    Client[终端 / 脚本 / UI]
-    PlanExec[计划执行器<br/>Plan Executor]
-    Client --> PlanExec
+  Client[调用方 / 助手界面] -->|POST /v1/tasks| API
+  subgraph NL[NL-TPS]
+    API --> Engine[规划编排]
+    Engine --> Intent[意图拆分]
+    Engine --> Binder[工具绑定]
+    Engine --> Validator[参数校验]
+    Engine --> Store[(任务存储)]
   end
-
-  ClientApp -->|POST /v1/tasks : goal, context| API
-
-  subgraph NL[NL-TPS<br/>自然语言任务规划服务]
-    API[API 层<br/>RESTful API]
-    Engine[任务规划引擎<br/>Task Planning Engine]
-    Loader[命令知识库加载器<br/>Command Knowledge Loader]
-    ModelClient[AI 模型客户端]
-    Mongo[(MongoDB<br/>命令集/审计元数据)]
-    LLM[大型语言模型<br/>LLM]
-
-    API <--> Engine
-    Engine <-->|加载命令集| Loader
-    Loader --> Mongo
-    Engine -->|生成 Prompt| ModelClient
-    ModelClient --> LLM
-    LLM -->|返回结构化计划| ModelClient
-    Engine -->|安全策略校验| Engine
-    ModelClient --> Engine
-  end
-
-  Engine -->|plan_ready / clarification_needed| ClientApp
+  Intent -->|Skill + 模型| LLM[Membership LLM]
+  Binder -->|单意图检索| Search[命令库检索<br/>DocIntel]
+  Binder -->|候选选择| LLM
+  Search --> Library[(系统命令库<br/>租户 0)]
+  Engine -->|plan_ready / clarification_needed| Client
 ```
 
-**工作流程:**
+### 2.1. 规划流水线
 
-1.  **接收任务**: 调用方将用户的自然语言目标（如 "在研发部加入一个叫张三的新员工"）通过 `POST /v1/tasks` 发送给 NL-TPS。
-2.  **加载知识**: 任务规划引擎根据**解析后的租户身份**（见第6节安全策略），从 MongoDB 加载该租户专属的命令集。
-    *   *优化策略*：对于大型命令集，使用 **向量检索 (Vector Search)** 根据用户目标语义检索 Top-N 个最相关的命令，而非加载全部。
-3.  **生成 Prompt**: 引擎将用户目标和加载的命令集组合成一个精心设计的 Prompt，发送给 LLM。
-4.  **AI 规划**: LLM 根据 Prompt 指示，将任务分解成一个包含步骤、参数和依赖关系的 JSON 计划。
-5.  **安全校验与返回**: 引擎对生成的计划进行**风险评估**（检查是否包含高危命令）。最后将计划封装成 `plan_ready` 响应（含风险等级）返回给调用方。
+输入处理取决于内容：简短文字可直接进入意图识别；包含大量背景的长文本先提取五类能力相关的业务要素，将散落的对象、关系及最新纠正关联，整理成可阅读的业务需求并保留原文来源，再进入下列识别与逐项规划。背景不是任务；模型提取缺项时先回查原文。G3.3A 关注取得文字后的理解与规划，不限定文字的提供方式。
 
-**容错与性能要点:**
+1. **接收与约束**：从可信身份确定租户和发起人；记录用户指定的对象、字段、数量、复用要求及禁止事项，不丢失或擅自扩大范围。
+2. **第一轮意图识别**：复用版本化系统 Skill，完整目标和必要对话能放入上下文时整篇输入；识别成员、组织、角色或岗位、资源、权限内用户希望完成的事、业务对象和明确关系，并指出范围外或不支持的要求。输入是业务语言，不附加接口、内部字段、状态代码或系统存在性判断；用户原文明说的条件须保留。
+3. **第二轮资料提取与逐意图规划**：针对每项意图，从相关原文和用户答复提取具体资料、来源及未提供项；系统对照现有工具合同与业务规则判断必需信息，先回看原文和最新纠正，仍缺少才询问。然后逐意图检索相关命令、安排依赖和操作，沿用既有能力与执行合同。对象查找、组织复用、成员同名和冲突处理由相应业务规则与功能负责，不由第一轮模型预判。
+4. **代码校验并交付**：检查目标覆盖、用户约束、依赖、命令合同、参数与受控引用，复用现有计划格式及任务生命周期交给既有执行器。对未来才产生的 ID 保存可验证的符号引用，不猜值；执行时取得结果后解析并在实际调用前复查权限和参数。
+5. **逐步执行和核验**：执行、确认、身份鉴权、恢复和结果核验由现有生命周期负责。依赖步骤完成并读回后推进；不确定写入先对账，不重放已确认的写操作。规划器不得直接执行业务命令。
 
-*   命令集加载优先走内存/本地缓存并设置过期时间，Mongo 不可用时可读只读副本。
-*   LLM 调用设置超时、重试与指数退避，必要时切换备用模型/供应商或返回明确错误码。
-*   Prompt 构建与解析均做输入校验和 JSON Schema 校验，失败路径要可观测（日志/指标/Audit）。
+以本地模型为主要目标：完整目标能放入上下文时，第一轮连同必要的 Skill 提示整篇输入，不携带全部命令；后续轮次仅使用当前意图的相关原文、资料和候选。只有确实超出上下文预算才分批或压缩，保留原文定位及对象、数量、关系、约束和最新纠正并复核完整性；对于超过窗口的商业文件，逐段提取与五类能力相关的业务要素，并关联跨段同一对象、关系、上下文和最新纠正；保留可回查的原文位置，复核遗漏和重复，不把每段当成独立任务或把无关内容强行归类。分段是必要的长文处理方式，而不是按换行拆成互不相关任务。输出预算不足不等于输入超限。代码保存任务、依赖、计划版本和结果。模型输出不足、目标遗漏或命令不可用时明确停止或澄清，不放宽范围。
+
+对于指定部门创建成员并分配角色，三个业务意图依次是成员处理、部门处理、角色处理。每个意图里的查询、写入和读回仍是各自可追踪的步骤；激活、主归属、对象复用与创建以具体用户目标和现有合同为准。用户要求不设密码、复用部门角色和不新建或删除对象时，整个计划均须遵守。
+
+### 2.2. 容错要点
+
+- 命令库加载走缓存，并设置过期时间；库不可用时明确报错，不使用过期或不一致的命令集。
+- 模型调用设置超时和有限次重试；失败时返回错误码和审计记录，不静默降级。
+- 模型输出做结构校验；校验失败只做一次修复，仍失败则返回错误码。
+- 规划中途失败保留已完成的意图结果，恢复时不重复已成功的意图。
 
 ## 3. 数据模型 (MongoDB)
 
-采用两个集合来存储和管理命令。
-
 ### 3.1. `command_sets` 集合
 
-存储命令集的元信息，用于组织和隔离。
+存放命令集元信息。系统命令库使用租户 `0`；业务租户的私有命令集（如有）单独隔离。
 
-**Schema:**
-
-```json
-{
-  "_id": "ObjectId",      // 主键
-  "name": "String",         // 命令集名称，需唯一，如 "membership-api-v2.4"
-  "description": "String",  // 命令集描述
-  "tenantId": "String",     // 所属租户ID，用于多租户隔离
-  "sourceType": "String",   // 来源类型, 如 "openapi", "manual"
-  "sourceUri": "String",    // 来源地址, 如 OpenAPI 文件的 URL
-  "version": "String",      // 版本号
-  "createdAt": "Date",
-  "updatedAt": "Date"
-}
-```
+| 字段 | 说明 |
+| --- | --- |
+| `_id` | 主键 |
+| `name` | 命令集名称；唯一范围以现有实现和租户隔离合同为准 |
+| `tenantId` | 所属租户，系统库为 `0` |
+| `sourceType` | `openapi` 或 `mcp` |
+| `sourceUri` | 来源地址或服务标识 |
+| `version` | 版本号 |
+| `createdAt` / `updatedAt` | 时间戳 |
 
 ### 3.2. `commands` 集合
 
-存储具体的原子命令定义。
+| 字段 | 说明 |
+| --- | --- |
+| `_id` | 主键 |
+| `commandSetId` | 关联 `command_sets._id` |
+| `tenantId` | 冗余租户 ID |
+| `command` | 唯一标识，HTTP 用 `METHOD /path/template`（如 `POST /v2/members/{id}/roles`），MCP 用 `MCP.<server>.<tool>` |
+| `module` | 所属管理模块：`member`、`org`、`role`、`resource`、`permission` |
+| `summary` / `description` | 摘要与详细描述，用于意图级检索 |
+| `riskLevel` | `normal`、`high`（需确认）、`critical` |
+| `parameters` | 参数列表：`name`、`in`、`description`、`required`、`schema`（JSON Schema） |
+| `responseSchema` | 响应结构，用于读取结果引用 |
+| `examples` | 自然语言示例，可选 |
+| `createdAt` / `updatedAt` | 时间戳 |
 
-**Schema:**
+### 3.3. 命令集治理
+
+- **来源**：当前支持 OpenAPI 和 MCP 两类来源。新增来源需要单独设计，不预先为无关格式留接口。
+- **版本与回滚**：契约变化生成新版本；发布成功与索引成功分别记录，索引失败不能报告整体成功。
+- **可见性**：规划时只加载调用方已授权的命令；授权以 Membership 的权限检查为准。
+
+## 4. 规划 Skill 与提示
+
+### 4.1. 为什么用 Skill
+
+拆分和提问等指导可以由 Membership 版本化发布的系统 Skill 提供；安全约束、用户明确指令和合同校验仍由代码保证，并以回归验证。Skill 由 DocIntel 提供，规划器通过 `skill_client` 读取并注入提示。
+
+Skill 内容包括：
+
+- **意图与模块**：以自然业务语言从完整目标识别五类意图、对象、关系及范围外要求；不判断系统现状或提前选择工具。第二轮从相关原文提取实际提供的资料及来源，未提供的不猜测。
+- **存在性策略**：示例使用下列内部语义，不预设为对外API或持久化字段。`reuse_only`：只允许唯一确认后复用，缺失则停止或询问；`create_if_missing`：唯一确认不存在且用户目标和授权允许时创建，已存在时按目标确认复用或询问；`verify_or_ask`：必须先确认对象身份和用户意图，无法唯一确定或不能判断如何处理时询问或停止。三者均须遵守用户禁止事项和服务端授权；同名不等于同一对象，不可静默复用。
+- **缺失信息表**：区分已明确、需澄清和经批准可生成的字段；未批准的初始凭据不生成。
+- **提问口径**：用业务语言提问，不要求用户了解接口或 JSONPath。
+- **粒度规则**：一个意图对应模块内一组相关动作，其检查、执行和读回是它的子步骤。
+
+Skill 文本必须声明：它不能覆盖认证、租户、授权、命令合同、确认和执行预算。
+
+### 4.2. 代码强制的约束（不可由 Skill 覆盖）
+
+- 调用身份、租户一致性和资源授权。
+- 工具合同的必填参数、类型和枚举；未解析的引用直接拒绝。
+- 写操作的确认与风险等级。
+- 规划和执行的次数、时间预算。
+- 未经确认不生成初始凭据；如未来获准生成，其交付和恢复需先明确安全合同，不能写入日志或任务正文。
+
+### 4.3. 各阶段提示
+
+| 阶段 | 输入 | 输出 |
+| --- | --- | --- |
+| 长文本准备（适用时） | 长文本、Skill；超窗口时分段 | 带原文来源的连贯业务需求，关联跨段对象和纠正 |
+| 第一轮意图识别 | 完整业务目标或整理后的业务需求、必要对话上下文、Skill | 五类业务意图、对象、明确关系及范围外要求 |
+| 第二轮资料提取 | 单个意图、相关原文和用户答复、Skill | 已提供资料、来源及未提供项 |
+| 合同对照与复核 | 已提取资料、相关工具合同、原文和纠正 | 满足要求、回看原文或必要的业务澄清 |
+| 逐意图工具选择 | 单个意图及其操作、少量候选命令 | 每个必要步骤的命令标识，或无匹配 |
+
+提示中不包含全部命令，也不包含整段目标的检索结果。
+
+### 4.4. 意图输出示例
+
+目标：创建张三，激活并设研发部为主归属，再分配已有角色 R1。
 
 ```json
 {
-  "_id": "ObjectId",          // 主键
-  "commandSetId": "ObjectId", // 外键，关联到 command_sets._id
-  "tenantId": "String",         // 冗余租户ID，便于查询
-  "command": "String",          // 命令唯一标识, 推荐使用 "METHOD /path/template", 如 "POST /v2/members/{id}/roles"
-  "summary": "String",          // 命令摘要/一句话描述，如 "给成员分配角色"
-  "description": "String",      // 详细描述
-  "tags": ["String"],           // 分类标签，如 ["Members", "Roles"]
-  "parameters": [               // 参数定义
-  "riskLevel": "String",        // [新增] 风险等级: "normal" (默认), "high" (需确认), "critical" (高危)
-    {
-      "name": "String",         // 参数名, 如 "id", "status"
-      "in": "String",           // 参数位置, "path", "query", "header", "body"
-      "description": "String",  // 参数的自然语言描述
-      "required": "Boolean",
-      "schema": {               // 参数的类型和约束 (JSON Schema)
-        "type": "String",       // "string", "integer", "boolean", "object", "array"
-        "enum": ["String"],
-        "properties": {}        // 对于 object 类型
-      }
-    }
-  ],
-  "examples": ["String"],       // 更多自然语言示例，用于增强AI理解
-  "createdAt": "Date",
-  "updatedAt": "Date"
+  "intents": [
+    {"id": "i1", "module": "member", "action": "创建成员张三", "existence": "verify_or_ask", "depends_on": []},
+    {"id": "i2", "module": "org", "action": "激活张三并设为研发部主归属", "existence": "reuse_only", "depends_on": ["i1"]},
+    {"id": "i3", "module": "role", "action": "为张三分配角色 R1", "existence": "reuse_only", "depends_on": ["i1", "i2"]}
+  ]
 }
 ```
 
-### 3.3. 命令集来源与治理原则
+意图数量由目标决定，不固定。上例中每个意图在绑定工具后可展开为若干子步骤。
 
-*   **来源可插拔**：NL-TPS 只要求“结构化命令集”，不依赖 OpenAPI。支持自定义 YAML/JSON、GraphQL SDL、gRPC proto、内部 DSL 或手工维护清单。OpenAPI 只是常见导入器示例，不是强依赖。
-*   **治理字段**：推荐在命令集元信息中补充 `version`、`owner`、`tenantScope`/`visibility`、`preconditions`（权限、前置调用）、`rateLimitHint` 等，便于审计、灰度与容量规划。
-*   **演进与回滚**：当上游契约（无论来源格式）新增/删除字段或路径调整时，需生成新的命令集版本，支持按租户/调用方灰度并保留快速回滚路径。
-*   **权限对齐**：将来源契约中的安全声明或标签映射到命令集的可见性/前置校验字段，规划时只加载调用方已授权的命令。
+## 5. REST API
 
-## 4. AI Prompt 核心设计
-
-Prompt 是驱动 AI 进行正确规划的关键。它必须教会 AI 如何思考。
-
-**模板结构:**
-
-```text
-# ROLE
-You are an expert AI Task Planner. Your goal is to convert a user's high-level objective into a precise, step-by-step execution plan based on a given set of available commands. You must think step-by-step and identify dependencies.
-
-# COMMANDS
-Here are the available commands you can use. Each command is an API endpoint.
-
-${command_definitions_json}
-
-# TASK
-User's objective: "${user_goal}"
-
-# INSTRUCTIONS
-1.  **Decomposition**: Break down the user's objective into a sequence of logical steps.
-2.  **Command Mapping**: For each step, find the most appropriate command from the available COMMANDS.
-3.  **Parameter Extraction**: Extract all necessary parameters for each command from the user's objective.
-4.  **Dependency Identification**: If a step requires information from a previous step's result (e.g., using a newly created member's ID), you MUST specify this dependency using JSONPath syntax (e.g., "$.steps[0].response.body.id").
-5.  **Existence Check**: If the user's objective implies operating on an existing entity (e.g., "in the 'R&D' department"), your plan should first include a step to search for that entity's ID (e.g., using a GET command with a filter).
-6.  **Output Format**: Respond ONLY with a valid JSON object adhering to the following schema. Do not add any explanations outside the JSON structure.
-
-# OUTPUT_SCHEMA
-{
-  "confidence": "A score from 0.0 to 1.0 indicating your confidence in the generated plan.",
-  "plan": [
-    {
-      "step": "Integer, starting from 1.",
-      "description": "A brief, human-readable description of what this step does.",
-      "command": "The unique identifier of the command to be executed (e.g., 'POST /v2/members').",
-      "params": {
-        "pathParams": { "key": "value or JSONPath expression" },
-        "queryParams": { "key": "value or JSONPath expression" },
-        "body": { "key": "value or JSONPath expression" }
-      }
-    }
-  ],
-  "question": "If the user's objective is ambiguous or missing critical information to create a complete plan, ask a clarifying question here. Otherwise, this should be null."
-}
-
-# RESPONSE
-```
-
-### 4.1. Prompt 生成与校验流程
-
-1.  **命令集过滤**：根据 `tenantId`、`commandSetNames`、调用方权限过滤可用命令集，按 `version`/优先级选择最新有效集合。
-2.  **上下文检索 (RAG)**：使用 Embedding 模型计算用户目标的向量，从命令集中检索语义最相关的 Top-N 个命令（及对应的 Few-shot 示例），解决上下文窗口限制并提升准确率。
-3.  **模型与超参**：按场景选择模型（如 gpt-4 规划 vs. gpt-3.5 兜底），统一温度、max_tokens、超时配置，设置重试与指数退避。
-4.  **安全防护**：对 `goal` 做输入校验和 Prompt 注入检测（黑名单/长度/正则），上下文和示例做 HTML/JSON escaping。
-5.  **结果校验**：对 LLM 输出做 JSON Schema 校验，缺失字段或格式错误时尝试一次自我修复；仍失败则返回 `clarification_needed` 或错误码。
-6.  **降级与记录**：LLM 超时/多次失败时返回明确错误码并记录审计，包含模型、耗时、重试次数和成本。
-
-## 5. REST API 规范
+以下为设计示例，不表示当前 API 已支持这些新增字段或状态。实施时沿用现有 API、计划格式及消费者合同；确需变更须先明确影响。
 
 **Base Path:** `/v1`
 
 ### 5.1. 命令集管理
 
-*   `POST /command-sets`: 创建一个新的命令集。
-*   `GET /command-sets`: 查询命令集列表。
-*   `POST /command-sets/{setId}/commands`: 在指定命令集中注册一个新命令。
-*   `GET /command-sets/{setId}/commands`: 查询指定命令集下的所有命令。
-*   `DELETE /command-sets/{setId}`: 删除一个命令集及其所有命令。
+- `POST /command-sets`：创建命令集（系统库仅由租户 0 的管理员维护）。
+- `GET /command-sets`：查询命令集列表。
+- `POST /command-sets/{setId}/commands`：注册命令。
+- `GET /command-sets/{setId}/commands`：查询命令。
+- `DELETE /command-sets/{setId}`：删除命令集及其命令。
 
 ### 5.2. 任务规划
 
-这是服务的核心端点。
+`POST /v1/tasks`
 
-`POST /tasks`
-
-**Request Body:**
+**请求**
 
 ```json
 {
-  "goal": "String", // 必需，用户的自然语言任务目标
-  "context": {      // 可选，提供执行上下文
-    "tenantId": "String", // 可选。在专属服务模式下由后端配置决定；公共模式下需与 Header 保持一致
-    "commandSetNames": ["String"], // 限定在此命令集范围内规划
-    "userId": "String"
+  "goal": "在研发部加入张三，并分配角色 R1",
+  "context": {
+    "commandSetNames": ["membership-system"],
+    "userId": "1"
   }
 }
 ```
 
-**Success Response (200 OK): `plan_ready`**
+`tenantId` 由可信身份决定，不由请求体指定；请求头与身份不一致时拒绝。
+
+**成功：`plan_ready`**
 
 ```json
 {
   "type": "plan_ready",
-  "confidence": 0.95,
-  "risk_assessment": {  // [新增] 风险评估结果
-    "level": "high",    // "normal" | "high" | "critical"
-    "message": "此计划包含不可逆的删除操作，请仔细核对。"
-  },
+  "taskId": "…",
+  "taskRevision": 1,
+  "confidence": 0.9,
+  "intents": [ { "id": "i1", "module": "member", "action": "创建成员张三", "existence": "verify_or_ask" } ],
+  "risk_assessment": { "level": "high", "message": "包含写操作，需确认后执行。" },
   "plan": [
     {
       "step": 1,
-      "description": "首先，查找名为'研发部'的组织的ID",
-      "command": "GET /v2/orgs",
-      "params": {
-        "queryParams": { "keyword": "研发部" }
-      }
+      "intent": "i1",
+      "description": "检查用户名是否已存在",
+      "command": "GET /v2/members",
+      "params": { "queryParams": { "username": "zhangsan" } }
     },
     {
       "step": 2,
-      "description": "然后，创建名为'张三'的新成员",
+      "intent": "i1",
+      "description": "创建成员张三",
       "command": "POST /v2/members",
-      "params": {
-        "body": {
-          "username": "zhangsan",
-          "fullName": "张三",
-          "email": "zhangsan@example.com"
-        }
-      }
-    },
-    {
-      "step": 3,
-      "description": "最后，将新成员关联到'研发部'",
-      "command": "POST /v2/members/{id}/orgs",
-      "params": {
-        "pathParams": {
-          "id": "$.steps[1].response.body.id" // 依赖第2步创建的成员ID
-        },
-        "body": {
-          "org_id": "$.steps[0].response.body.data[0].id" // 依赖第1步查到的组织ID
-        }
-      }
+      "params": { "body": { "username": "zhangsan", "fullName": "张三" } }
     }
   ]
 }
 ```
 
-**Success Response (200 OK): `clarification_needed`**
+示例只展示意图和部分步骤，不能作为完整计划或现有 API 响应的证据。
+
+参数引用（如新成员的 ID）在规划时以现有执行合同支持的受控引用表达；执行前由代码从已完成步骤解析并校验，不猜测尚不存在的值。
+
+**澄清：`clarification_needed`**
 
 ```json
 {
   "type": "clarification_needed",
-  "confidence": 0.4,
-  "question": "您是指哪个'研发部'？我们系统中有'上海研发部'和'北京研发部'。"
+  "taskId": "…",
+  "question": "您指的研发部是哪一个？系统中有'上海研发部'和'北京研发部'。",
+  "pending": [ { "intent": "i2", "field": "org_id" } ]
 }
 ```
 
-**Error Response (4xx/5xx):**
+用户答复后沿用同一 `taskId` 和已确认目标；仅在新信息影响时调整相关未完成意图，不重放已成功的操作。
+
+**错误**
 
 ```json
 {
-  "error_code": "NO_COMMAND_SET_FOUND",
-  "error_message": "未找到与租户 'tenant-123' 关联的命令集。"
+  "error_code": "COMMAND_SET_UNAVAILABLE",
+  "error_message": "未找到租户可用的系统命令库。"
 }
 ```
 
-### 5.3. 任务生命周期与回调
+错误码至少包括：`COMMAND_SET_UNAVAILABLE`、`LLM_TIMEOUT`、`PLAN_VALIDATION_FAILED`、`PERMISSION_DENIED`、`NO_MATCHING_COMMAND`。
 
-*   **任务标识**：推荐在 `plan_ready` / `clarification_needed` 响应中返回 `taskId`、`planVersion`，便于调用方记录与重试。`planVersion` 对应命令集版本或 prompt 模式。
-*   **状态流转**：`created` → `planned`（含 plan）或 `clarification_needed`，失败进入 `failed`，可按 `taskId` 重新触发规划或撤销。
-*   **获取计划**：除同步返回外，可提供 `GET /tasks/{taskId}` 查询最新计划或澄清问题，便于异步执行器轮询或回调。
-*   **回调可选**：如需推送模式，可约定 `callbackUrl`，规划完成后回调携带 `taskId`、`planVersion`、`plan` 或 `question`。
-*   **错误码覆盖**：除示例错误外，应补充如 `LLM_TIMEOUT`、`PLAN_VALIDATION_FAILED`、`NO_AVAILABLE_COMMANDS`、`PERMISSION_DENIED` 等，以便调用方做幂等/重试策略。
+### 5.3. 任务生命周期
+
+- **任务状态**：沿用现有任务生命周期及其消费者合同，现有路径包括 `created`、`planning`、`waiting_user`、`awaiting_confirmation`、`running`、`recovering`、`verifying`、`awaiting_verification`、`completed`、`partial`、`failed`、`needs_review`、`cancelling` 和 `cancelled`；实施前以实际生命周期与消费者合同核对，不因本设计擅自重命名。任务状态与步骤或执行状态分别记录，不互相替代。
+- **标识**：`plan_ready` 与 `clarification_needed` 都返回 `taskId` 和 `taskRevision`。修订号递增表示计划或答复已更新。
+- **查询**：`GET /v1/tasks/{taskId}` 返回当前状态、计划、待澄清事项和已完成步骤。
+- **恢复**：同一任务可在符合现有合同的失败或等待用户状态后继续；恢复保留目标、已完成工作、身份和租户上下文，并重新校验当前授权，不重放已成功的写入。中断、重启、取消、并发、未知写结果及状态转移遵循 Membership 改造计划 §6.4，不能仅靠本状态列表推断可恢复。
 
 ## 6. 安全与运维
 
-NL-TPS 不再单独实现安全与运维能力，而是**直接复用成员管理系统（Membership）**现有的认证、审计和观测堆栈。调用方需按照《docs/MEMBERSHIP_USAGE_MANUAL.md》及 `docs/membership_v2.4_openapi.yaml` 的约定进行接入。整体责任划分如下：
+NL-TPS 复用 Membership 的认证、授权、审计和观测能力，不单独实现这些链路。
 
-1. **认证 / 授权链路**：所有进入 NL-TPS 的请求必须先通过 Membership 的 Auth 组件获取 `Bearer Token`。**租户上下文解析**由服务启动配置 `SERVICE_TENANT_ID` 决定：
-    *   **公共服务模式** (`SERVICE_TENANT_ID=0`)：服务作为系统级公共设施运行。请求**必须**携带 `X-Tenant-ID` 头以动态指明当前业务租户。
-    *   **专属服务模式** (`SERVICE_TENANT_ID!=0`)：服务作为特定租户（如私有化部署）的专属资源运行。请求头 `X-Tenant-ID` 若存在则**必须与配置一致**，否则拒绝访问；若省略则默认使用配置的 ID。
-    NL-TPS 仅校验令牌有效性与租户一致性，其余用户生命周期、客户端凭证、OTP、自动登录等均由 Membership 负责。
-2. **多租户隔离与 RBAC**：租户、组织、角色、权限完全沿用 Membership 模型（手册 4.3、6.x 节）。NL-TPS 接口根据 `tenantId` 与 token claim 推断调用方上下文，并在规划时仅加载相应租户被授权的命令集。命令执行权限交由调用方结合 Membership 的 `/v2/permissions/check` 等接口裁决。
-3. **审计合规**：所有规划请求及 AI 调用元数据写入 Membership 的 `audit_outbox` 流（水位、令牌、planId、置信度、LLM 成本等）。合规团队可复用现有 Kafka/Mongo 订阅与运维面板，无需在 NL-TPS 中重复实现审计链路。
-4. **运维与可观测性**：指标体系（Prometheus）、结构化日志、告警、灰度与速率限制均复用 Membership 平台的 SRE 规范。NL-TPS 仅需暴露基础运行指标（如 LLM 延迟、Prompt 错误），并将其作为 Membership 的子系统注册到 `settings/observability` 配置中。
-5. **安全基线**：输入校验、Prompt 注入检测、敏感字段脱敏等按 Membership 安全部门发布的基线执行；密钥与 LLM Provider 凭证纳入 Membership 统一的 Secret 管理（Vault/KMS）。
-6. **运维指标与 SLO**：NL-TPS 应上报核心指标（如 `tasks_received_total`、`llm_latency_ms`、`plan_validation_fail_total`、`llm_retry_total`），并按 Membership SLO 模板配置告警；审计日志与留存周期沿用 Membership 统一策略，无需单独定义。
+1. **认证与租户**：请求必须携带 Membership 签发的 Bearer Token。租户上下文由可信身份决定；`X-Tenant-ID` 与令牌不一致时拒绝。
+2. **授权**：规划只加载调用方被授权的命令；执行权限由 Membership 对每次实际调用裁决，规划结果不构成授权。
+3. **审计**：规划请求、意图结果、模型调用元数据（模型、耗时、重试次数）写入 Membership 的审计流。审计记录的发起人与执行身份分开记录。
+4. **敏感信息**：占位密码、凭据和业务敏感内容不进入日志、提示或审计正文；密钥统一由 Membership 的 Secret 管理保存。
+5. **指标**：至少暴露 `tasks_received_total`、`intents_total`、`llm_latency_ms`、`plan_validation_fail_total`、`llm_retry_total`，并接入 Membership 的观测体系。
 
-通过上述方式，NL-TPS 可以聚焦在“任务规划”核心能力，同时享受 Membership 在认证、合规、运维方面的成熟保障。未来如 Membership 安全策略升级，只需更新共用文档和配置即可联动生效。
+## 7. 待确认事项
+
+以下事项与改造计划 §10 一致，未确认前不得在实现中预设结论：
+
+1. **初始凭据生成**：是否允许生成、如何安全交付及恢复；未确认前不实施，用户明确不设置时不生成。
+2. **对象复用**：用户指定复用时须唯一确认身份、范围及授权；同名不唯一或身份不明时提问或停止，不能静默复用。

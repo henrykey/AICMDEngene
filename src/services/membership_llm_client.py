@@ -42,7 +42,7 @@ class MembershipLLMClient:
         return {"Authorization": "Bearer " + auth_token,
             "X-Tenant-ID": str(tenant_id), "X-User-ID": str(user_id)}
 
-    async def timeout_seconds(self, tenant_id, user_id, auth_token):
+    async def _resolved_providers(self, tenant_id, user_id, auth_token):
         headers = self._headers(tenant_id, user_id, auth_token)
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
@@ -57,6 +57,20 @@ class MembershipLLMClient:
             providers = data['providers']
             if data['purpose'] != 'membership.assistant' or not isinstance(providers, list) or not providers:
                 raise ValueError()
+            return providers
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(503, "Membership Chat configuration unavailable") from None
+
+    async def planning_context_window(self, tenant_id, user_id, auth_token):
+        providers = await self._resolved_providers(tenant_id, user_id, auth_token)
+        windows = [p.get('contextWindow') for p in providers if isinstance(p, dict)]
+        if len(windows) != len(providers) or any(type(n) is not int or n <= 0 for n in windows):
+            raise HTTPException(503, "Membership Chat context window unavailable")
+        return min(windows)
+
+    async def timeout_seconds(self, tenant_id, user_id, auth_token):
+        providers = await self._resolved_providers(tenant_id, user_id, auth_token)
+        try:
             timeouts = [provider['timeout'] for provider in providers]
             if any(isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value <= 0 for value in timeouts):
