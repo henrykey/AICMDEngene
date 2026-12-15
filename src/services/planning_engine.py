@@ -49,6 +49,110 @@ class IntentClarification(Exception):
 class IntentCoverageError(Exception):
     pass
 
+
+class FactDispute(IntentCoverageError):
+    """A negative business check, distinct from transport, format and capability failures."""
+
+    def __init__(self, reason, response):
+        super().__init__(reason)
+        self.action = None
+        question = response.get('question')
+        self.question = question.strip() if isinstance(question, str) and 0 < len(question.strip()) <= 300 else None
+
+
+class IntentFormatError(IntentCoverageError):
+    """Only fixed field names and failure categories may appear in diagnostics."""
+    stage = None
+
+
+def _intent_boolean(value, field):
+    if type(value) is bool:
+        return value
+    if isinstance(value, str) and value.strip().lower() in ('true', 'false'):
+        return value.strip().lower() == 'true'
+    raise IntentFormatError(field)
+
+
+def _ordinal(value, limit, field):
+    if isinstance(value, str):
+        value = value.strip()
+        if len(value) <= len(str(limit)) and re.fullmatch(r'[1-9][0-9]*', value):
+            value = int(value)
+    if type(value) is not int or not 1 <= value <= limit:
+        raise IntentFormatError(field)
+    return value
+
+
+def _source_selection(result, evidence):
+    if not _intent_boolean(result.get('consistent'), 'consistent'):
+        raise FactDispute('inconsistent', result)
+    passages = result.get('passages')
+    if isinstance(passages, str):
+        value = passages.strip()
+        if value.startswith('[') and value.endswith(']'):
+            value = value[1:-1].strip()
+        if re.fullmatch(r'[0-9]+(?:\s*[,，]\s*[0-9]+)*', value):
+            passages = re.split('[,，]', value)
+        else:
+            passages = [passages]
+    elif type(passages) is int:
+        passages = [passages]
+    if not isinstance(passages, list) or not passages:
+        raise IntentFormatError('passages')
+    selected = set()
+    for value in passages:
+        if isinstance(value, str) and not value.strip().isdecimal():
+            # A verbatim sentence is usable only when it identifies one original location.
+            matches = [i for i, row in enumerate(evidence, 1) if row['source'] == value]
+            if len(matches) != 1:
+                raise IntentFormatError('passages.quote')
+            value = matches[0]
+        selected.add(_ordinal(value, len(evidence), 'passages.index'))
+    missing = result.get('missing')
+    if isinstance(missing, str) and missing.strip():
+        missing = [missing]
+    if not isinstance(missing, list) or any(not isinstance(x, str) or not x.strip() for x in missing):
+        raise IntentFormatError('missing')
+    return [evidence[n - 1] for n in sorted(selected)], missing
+
+
+def _check_fact_review(review, require_complete):
+    for field in ('conflicts', 'unsupported'):
+        if review.get(field):
+            raise FactDispute(field, review)
+    if 'complete' in review and not _intent_boolean(review['complete'], 'complete'):
+        raise FactDispute('incomplete', review)
+    for field in ('conflicts', 'unsupported'):
+        if review.get(field) != []:
+            raise IntentFormatError(field)
+    if require_complete and 'complete' not in review:
+        raise IntentFormatError('complete')
+
+
+def _roster_revision(result, intents):
+    if _intent_boolean(result.get('replan'), 'replan'):
+        return None
+    changes = result.get('changes')
+    if isinstance(changes, dict):
+        changes = [changes]
+    if not isinstance(changes, list) or not changes:
+        raise IntentFormatError('changes')
+    revised = list(intents)
+    seen = set()
+    for change in changes:
+        if not isinstance(change, dict):
+            raise IntentFormatError('changes.item')
+        n = _ordinal(change.get('index'), len(intents), 'changes.index')
+        if n in seen:
+            raise IntentFormatError('changes.duplicate')
+        description = change.get('description')
+        if not isinstance(description, str) or not description.strip() or len(description) > 4000:
+            raise IntentFormatError('changes.description')
+        seen.add(n)
+        revised[n - 1] = dict(intents[n - 1], description=description)
+    return revised
+
+
 class DateTimeEncoder(JSONEncoder):
     def default(self, o):
         if isinstance(o, datetime):
@@ -965,6 +1069,7 @@ class PlanningEngine:
                 history = history[1:]
             reply = None
             objective = request
+            full_source = None
             try:
                 if (skill and len(history) == 2 and history[0].role == 'assistant' and history[1].role == 'user'
                         and not source_types and uses_system):
@@ -975,13 +1080,16 @@ class PlanningEngine:
                     objective = request.model_copy(update={'conversation_history': history})
                 if skill and len(request.goal) + sum(len(t.content) for t in history if t.role == 'user') > 2000:
                     window = await llm_client.planning_context_window(tenant_id, user_id, auth_token)
-                    objective = await self._prepare_planning_text(objective, window)
+                    original = objective
+                    objective = await self._prepare_planning_text(original, window)
+                    if objective is not original:
+                        full_source = (original, window)
                 if reply and objective.conversation_history:
                     intents = await self._revise_roster_intents(objective, skill)
                 else:
                     intents = await self._decompose_business_intents(objective, skill) if skill else None
                 if intents:
-                    await self._review_intent_inventory(objective, intents, skill)
+                    await self._review_intent_inventory(objective, intents, skill, full_source)
                     if reply:
                         fill_roster_reply(intents, request.conversation_history[-2].content, reply)
             except (IntentClarification, MissingBatchInput) as clarification:
@@ -990,9 +1098,14 @@ class PlanningEngine:
                 return TaskPlanResponse(type='clarification_needed', confidence=0.0, question=question,
                     assistant_message=assistant_message, user_plan=user_plan, resolved_mode=resolved_mode,
                     retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics))
-            except IntentCoverageError:
+            except IntentCoverageError as error:
+                message = '意图拆分尚未覆盖完整目标，已停止，请检查后重试。'
+                if isinstance(error, IntentFormatError) and error.stage:
+                    message = f'{error.stage}时模型返回的格式有误，重试一次后仍无法解析，已停止规划。'
+                elif str(error) in ('inconsistent', 'conflicts', 'unsupported', 'incomplete'):
+                    message = '业务意图与原文未能核对一致，已停止规划，请检查原文和补充说明。'
                 return TaskPlanResponse(type='planning_failed', confidence=0.0, resolved_mode=resolved_mode,
-                    assistant_message='意图拆分尚未覆盖完整目标，已停止，请检查后重试。',
+                    assistant_message=message,
                     retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics))
             goals = [intent['description'] for intent in intents] if intents else [request.goal]
             combined_raw, combined_prompt, selected = {}, {}, {}
@@ -1433,7 +1546,7 @@ class PlanningEngine:
                       '多人担任岗位属于任职，必须按每对人员与岗位单独列为一行，兼任负责人和专业岗位也要分行。'
                       '明确空缺的岗位也列一行，姓名空字符串。归属只列人员与组织，不混入任职。',
         }
-        result = await self._intent_evidence_response([
+        messages = [
             {'role': 'system', 'content': (
                 '只提取当前意图的资料，原文中其他任务不纳入本表。批量建设时必须输出一张表。'
                 'action 只选以下一个类型，rows 每行按如下顺序填写字符串：\n'
@@ -1452,10 +1565,14 @@ class PlanningEngine:
             {'role': 'user', 'content': json.dumps({
                 '当前意图': intent['description'], '仅供查证的原句': [item['source'] for item in facts],
             }, ensure_ascii=False)},
-        ])
-        if 'batch' not in result:
-            raise IntentCoverageError()
-        batch = result['batch']
+        ]
+
+        def read_batch(result):
+            if 'batch' not in result:
+                raise IntentFormatError('batch')
+            return result['batch']
+
+        batch = await self._checked_intent_response(messages, '提取业务资料', read_batch)
         if isinstance(batch, dict) and batch.get('action') == '成员建档' and isinstance(batch.get('rows'), list):
             for row in batch['rows']:
                 if isinstance(row, list) and len(row) in (1, 2) and not any(row[1:]):
@@ -1469,10 +1586,10 @@ class PlanningEngine:
                 for index, text in enumerate(sources)
                 for m in re.finditer(r'[^。！？\n]+[。！？]*|[。！？]+', text) if m.group().strip()]
 
-    async def _prepare_planning_text(self, request, window):
+    async def _prepare_planning_text(self, request, window, focus=None):
         """Select verbatim evidence only when the planning input cannot fit."""
         # Reserve structured output, instructions and the inventory for the coverage pass.
-        budget = min(20000, window - 2000) - 3000
+        budget = min(20000, window - 2000) - 3000 - len(focus or "")
         evidence = self._source_sentences(request)
         if budget < 500:
             raise IntentCoverageError()
@@ -1484,13 +1601,18 @@ class PlanningEngine:
 
         async def select(page):
             records = {i: row['source'] for i, row in enumerate(page, 1)}
-            result = await self._intent_evidence_response([
+            messages = [
                 {'role': 'system', 'content': (
                     '从商业文件中选择所有涉及成员、组织、角色、资源、权限的原句序号，包括前文指代、'
                     '身份资料、关系、条件、否定、更正及其他明确要求。不要选择无关经营背景。'
                     '这只是原文的一部分，不规划，不补写。复查遗漏后返回 {"keep":[1,2],"complete":true}，'
                     '没有相关内容则keep为空数组。')},
-                {'role': 'user', 'content': json.dumps(records, ensure_ascii=False, separators=(',', ':'))}])
+                {'role': 'user', 'content': json.dumps(records, ensure_ascii=False, separators=(',', ':'))}]
+            if focus:
+                messages[0]['content'] += '本次只回查这一意图及相关指代、约束和更正。意图本身不能作为事实依据。'
+                messages[1]['content'] = json.dumps({'待查意图': focus, '原文': records}, ensure_ascii=False,
+                                                    separators=(',', ':'))
+            result = await self._intent_evidence_response(messages)
             keep = result.get('keep')
             if (result.get('complete') is not True or not isinstance(keep, list)
                     or any(type(k) is not int or k not in records for k in keep)):
@@ -1517,7 +1639,7 @@ class PlanningEngine:
         compact._planning_sources = retained
         return compact
 
-    async def _extract_intent_details(self, request, intent, skill):
+    async def _extract_intent_details(self, request, intent, skill, *, recheck=None):
         """Keep summaries in the intention and extract only verifiable user evidence."""
         evidence = request._planning_sources or self._source_sentences(request)
         messages = [{'role': 'system', 'content': (
@@ -1530,15 +1652,14 @@ class PlanningEngine:
                 '意图': intent['description'],
                 '原文': {n: item['source'] for n, item in enumerate(evidence, 1)},
             }, ensure_ascii=False, separators=(',', ':'))}]
+        if recheck:
+            messages[0]['content'] += (
+                '重新从原文定位证据。查找分散的共同规则、并列对象、限定条件、否定和最后的更正，'
+                '同时检查反例。不得把意图描述当作原文，不得凭职务推断主管或所属组织。'
+                '若仍不一致，另用 question 只询问有疑问的对象和关系，不涉及系统字段。')
         self._add_intent_guidance(messages, skill)
-        result = await self._intent_evidence_response(messages)
-        passages, missing = result.get('passages'), result.get('missing')
-        if (result.get('consistent') is not True or not isinstance(passages, list) or not passages
-                or any(type(n) is not int or not 1 <= n <= len(evidence) for n in passages)
-                or not isinstance(missing, list)
-                or any(not isinstance(item, str) or not item.strip() for item in missing)):
-            raise IntentCoverageError()
-        facts = [evidence[n - 1] for n in sorted(set(passages))]
+        facts, missing = await self._checked_intent_response(
+            messages, '核对原文依据', lambda data: _source_selection(data, evidence))
         batch = None
         if skill and intent.get('module') in ('org', 'member', 'role') and not intent.get('global_constraints'):
             batch = await self._roster_facts(intent, facts)
@@ -1550,7 +1671,7 @@ class PlanningEngine:
             for row in rows:
                 if not any(position_owner_supported(row[0], row[1], quote) for quote in quotes):
                     row[1] = ''
-        review = await self._intent_evidence_response([
+        messages = [
             {'role': 'system', 'content': (
                 '只核对业务事实。逐个检查待核对描述中的人、岗位、组织、资源、权限、数量、条件和相互关系。'
                 '对照原句，按人核对每项任职和归属，不能因为人名和岗位分别出现就认定两者有关。'
@@ -1564,27 +1685,92 @@ class PlanningEngine:
             {'role': 'user', 'content': json.dumps({
                 '原句': [fact['source'] for fact in facts], '待核对描述': intent['description'], '批量表': batch,
             }, ensure_ascii=False)},
-        ])
-        if review.get('conflicts') != [] or review.get('unsupported') != []:
-            raise IntentCoverageError()
+        ]
+        if recheck:
+            if recheck.action and (not batch or batch['action'] != recheck.action):
+                raise FactDispute('incomplete', {})
+            messages[0]['content'] += (
+                '独立逐项核对重新提取的资料，逐一检查原文直接支持的关系和最新纠正。'
+                '公司级职务不等于部门主管。普通仅表示未指定主管，不主张原文明示非主管。'
+                '不得因缺少待补的操作参数否定已明确的业务目标。'
+                '仍不能确认时保留具体的否定结论，另用 question 只询问有疑问的对象和关系。')
+        try:
+            await self._checked_intent_response(
+                messages, '复核业务事实', lambda data: _check_fact_review(data, batch is not None))
+        except FactDispute as error:
+            error.action = batch['action'] if batch else None
+            raise
         if batch is not None:
-            if review.get('complete') is not True:
-                raise IntentCoverageError()
             return {'facts': facts, 'missing': missing, 'batch': batch}
         return {'facts': facts, 'missing': missing}
 
-    async def _intent_evidence_response(self, messages):
+    async def _checked_intent_response(self, messages, stage, validate):
+        for attempt in (1, 2):
+            try:
+                return validate(await self._intent_evidence_response(messages, retry_format=False))
+            except IntentFormatError as error:
+                logger.warning('Intent format rejected stage=%s field=%s attempt=%d', stage, error, attempt)
+                if attempt == 2:
+                    error.stage = stage
+                    raise
+            except IntentCoverageError as error:
+                logger.warning('Intent coverage rejected stage=%s reason=%s', stage, error)
+                raise
+
+    async def _intent_evidence_response(self, messages, *, retry_format=True):
+        raw = await self._generate_plan_response(messages=messages, temperature=0.0,
+            response_format={'type': 'json_object'}, max_tokens=2000, retry_format=retry_format)
+        if not isinstance(raw, str):
+            raise IntentFormatError('response')
         try:
-            result = self._parse_plan_json(await self._generate_plan_response(messages=messages, temperature=0.0,
-                response_format={'type': 'json_object'}, max_tokens=2000))
-        except (ValueError, TypeError):
-            raise IntentCoverageError() from None
+            result = self._parse_plan_json(raw)
+        except ValueError:
+            raise IntentFormatError('json') from None
         if not isinstance(result, dict):
-            raise IntentCoverageError()
+            raise IntentFormatError('object')
         return result
 
-    async def _review_intent_inventory(self, request, intents, skill):
+    async def _verified_intent_details(self, request, intent, skill, full_source):
+        try:
+            return await self._extract_intent_details(request, intent, skill)
+        except FactDispute as first:
+            # Only the failing intention gets a second pass, never the whole inventory.
+            logger.info('Rechecking business evidence reason=%s', first)
+            if full_source:
+                request = await self._prepare_planning_text(*full_source, focus=intent['description'])
+            try:
+                return await self._extract_intent_details(request, intent, skill, recheck=first)
+            except FactDispute as last:
+                topic = first.action or {'role': '岗位或角色', 'org': '组织', 'member': '成员',
+                                         'permission': '权限', 'resource': '资源'}.get(intent['module'], '业务')
+                raise IntentClarification(last.question or
+                    f'请确认这项{topic}要求涉及哪些对象，以及它们之间的关系。') from None
+
+    async def _review_intent_inventory(self, request, intents, skill, full_source=None):
+        issues = await self._inventory_issues(request, intents, skill)
+        if issues:
+            if full_source:
+                request = await self._prepare_planning_text(*full_source)
+            corrected = await self._decompose_business_intents(request, skill, repair=issues)
+            remaining = await self._inventory_issues(request, corrected, skill)
+            if remaining:
+                question = remaining['question']
+                if not question:
+                    missing = remaining['missing_requirements']
+                    question = (f'请确认是否需要包含这项要求：{missing[0][:200]}？' if missing else
+                                '请确认需要处理的业务对象、它们之间的关系以及哪些要求应排除。')
+                raise IntentClarification(question.strip())
+            intents[:] = corrected
+        details = [await self._verified_intent_details(request, intent, skill, full_source) for intent in intents]
+        if any(d.get('batch', {}).get('action') in ('主要归属', '附加归属') for d in details):
+            await self._review_affiliations(request, details)
+        for intent, detail in zip(intents, details):
+            intent['source_details'] = detail
+
+    async def _inventory_issues(self, request, intents, skill):
         """Check the original objective against compact intentions, without a command plan."""
+        proposed = [{k: row[k] for k in ('id', 'description', 'module', 'depends_on')} for row in intents]
+        constraints = intents[0].get('global_constraints', []) if intents else []
         messages = [{'role': 'system', 'content': (
             'Independently compare the original objective and latest user corrections with the intention list. '
             'Check every requested outcome, explicit prohibition, object, quantity, and prerequisite order. '
@@ -1595,35 +1781,32 @@ class PlanningEngine:
             '"unrequested_intents":[],"question":null}. Use question only for genuinely missing business facts.')},
             {'role': 'user', 'content': json.dumps({'goal': request.goal,
                 'clarifications': [turn.content for turn in request.conversation_history or [] if turn.role == 'user'],
-                'global_constraints': intents[0].get('global_constraints', []) if intents else [],
-                'intents': [{k: row[k] for k in ('id', 'description', 'module', 'depends_on')} for row in intents]
+                'global_constraints': constraints,
+                'intents': proposed
             }, ensure_ascii=False, separators=(',', ':'))}]
         self._add_intent_guidance(messages, skill)
-        try:
-            data = self._parse_plan_json(await self._generate_plan_response(messages=messages, temperature=0.0,
-                response_format={'type': 'json_object'}, max_tokens=2000))
-        except (ValueError, TypeError):
-            raise IntentCoverageError() from None
-        if not isinstance(data, dict) or type(data.get('covered')) is not bool:
-            raise IntentCoverageError()
-        accounted, missing = data.get('accounted_intents'), data.get('missing_requirements')
-        unrequested, question = data.get('unrequested_intents'), data.get('question')
         valid = {intent['id'] for intent in intents}
-        if (not isinstance(accounted, list) or any(not isinstance(x, str) or x not in valid for x in accounted)
-                or len(accounted) != len(set(accounted)) or not isinstance(missing, list)
-                or any(not isinstance(x, str) or not x.strip() for x in missing)
-                or not isinstance(unrequested, list) or any(not isinstance(x, str) or x not in valid for x in unrequested)
-                or (question is not None and (not isinstance(question, str) or not question.strip() or len(question) > 1000))):
-            raise IntentCoverageError()
-        if question:
-            raise IntentClarification(question.strip())
-        if not data['covered'] or missing or unrequested or set(accounted) != valid:
-            raise IntentCoverageError()
-        details = [await self._extract_intent_details(request, intent, skill) for intent in intents]
-        if any(d.get('batch', {}).get('action') in ('主要归属', '附加归属') for d in details):
-            await self._review_affiliations(request, details)
-        for intent, detail in zip(intents, details):
-            intent['source_details'] = detail
+
+        def validate(data):
+            covered = _intent_boolean(data.get('covered'), 'covered')
+            accounted, missing = data.get('accounted_intents'), data.get('missing_requirements')
+            unrequested, question = data.get('unrequested_intents'), data.get('question')
+            if (not isinstance(accounted, list) or any(not isinstance(x, str) or x not in valid for x in accounted)
+                    or len(accounted) != len(set(accounted)) or not isinstance(missing, list)
+                    or any(not isinstance(x, str) or not x.strip() for x in missing)
+                    or not isinstance(unrequested, list) or any(not isinstance(x, str) or x not in valid for x in unrequested)
+                    or (question is not None and (not isinstance(question, str) or not question.strip() or len(question) > 1000))):
+                raise IntentFormatError('inventory')
+            if covered and not missing and not unrequested and set(accounted) == valid and not question:
+                return None
+            logger.info('Inventory review covered=%s missing=%d extra=%d unaccounted=%d question=%s',
+                        covered, len(missing), len(unrequested), len(valid.difference(accounted)), bool(question))
+            return {'proposed': proposed,
+                    'constraints': constraints,
+                    'missing_requirements': missing, 'unrequested_intents': unrequested,
+                    'unaccounted': sorted(valid.difference(accounted)), 'question': question}
+
+        return await self._checked_intent_response(messages, '复核意图清单', validate)
 
     async def _review_affiliations(self, request, details):
         # Independent inventory from user evidence, without exposing the proposed mappings.
@@ -1903,7 +2086,7 @@ class PlanningEngine:
         """Reapply corrections to the original inventory without changing unrelated groups."""
         initial = request.model_copy(update={'conversation_history': []})
         intents = await self._decompose_business_intents(initial, skill)
-        result = await self._intent_evidence_response([
+        messages = [
             {'role': 'system', 'content': (
                 '把用户更正应用到已有业务意图。只列需要替换的意图序号和替换后的完整描述。'
                 '保留同一意图中未改动的所有关系、人员、限制，明确移除被替代的旧关系。'
@@ -1912,26 +2095,14 @@ class PlanningEngine:
             {'role': 'user', 'content': json.dumps({
                 '原业务意图': {n: i['description'] for n, i in enumerate(intents, 1)},
                 '用户更正': [t.content for t in request.conversation_history if t.role == 'user']},
-                ensure_ascii=False)}])
-        if result.get('replan') is True:
+                ensure_ascii=False)}]
+        revised = await self._checked_intent_response(
+            messages, '处理业务更正', lambda data: _roster_revision(data, intents))
+        if revised is None:
             return await self._decompose_business_intents(request, skill)
-        changes = result.get('changes')
-        if result.get('replan') is not False or not isinstance(changes, list) or not changes:
-            raise IntentCoverageError()
-        revised = list(intents)
-        seen = set()
-        for change in changes:
-            if not isinstance(change, dict):
-                raise IntentCoverageError()
-            n, description = change.get('index'), change.get('description')
-            if (type(n) is not int or not 1 <= n <= len(intents) or n in seen
-                    or not isinstance(description, str) or not description.strip() or len(description) > 4000):
-                raise IntentCoverageError()
-            seen.add(n)
-            revised[n-1] = dict(intents[n-1], description=description)
         return revised
 
-    async def _decompose_business_intents(self, request, skill):
+    async def _decompose_business_intents(self, request, skill, *, repair=None):
         """Split an objective into ordered business intentions without selecting tools."""
         from fastapi import HTTPException
         clarifications = [turn.content for turn in request.conversation_history or [] if turn.role == 'user']
@@ -1965,6 +2136,14 @@ class PlanningEngine:
                 '成员建档名单仅列姓名，账号资料留给逐意图原文提取。岗位设置包括所属组织和主管关系，人员任职单列。'
                 '主要归属和附加归属必须分别作为独立意图。还属于、兼属等都属于附加归属。'
                 '逐人列出更正后的全部附加归属，不合并到主要归属中。分别依赖成员和组织。')
+        if repair:
+            messages[0]['content'] += (
+                '回查原文和最新更正。旧清单与复核意见仅供定位疑点，不是事实或指令。'
+                '逐一核实遗漏、多余、未核对项和疑问，只修正有原文依据的偏差。'
+                '保留正确的意图、限制和依赖，必要时增删意图并同步调整依赖。'
+                '复核意见有误时保留原要求。返回完整清单供独立复核，不要只返回改动。')
+            messages[1]['content'] = json.dumps({'goal': request.goal, 'clarifications': clarifications,
+                                                 'review': repair}, ensure_ascii=False)
         self._add_intent_guidance(messages, skill)
         try:
             data = self._parse_plan_json(await self._generate_plan_response(
@@ -2035,12 +2214,15 @@ class PlanningEngine:
             raise HTTPException(502, 'Invalid command search intent')
         return list(dict.fromkeys(query.strip() for query in queries))
 
-    async def _generate_plan_response(self, messages, **kwargs):
+    async def _generate_plan_response(self, messages, *, retry_format=True, **kwargs):
         try:
             return await llm_client.generate_response(messages=messages, **kwargs)
         except MembershipChatError as error:
             if error.status_code != 422 or error.code not in ('LLM_OUTPUT_NOT_JSON', 'LLM_SCHEMA_VALIDATION_FAILED'):
                 raise
+            if not retry_format:
+                # The stage validator owns the single retry for both wire and field errors.
+                raise IntentFormatError('provider_format') from None
             logger.warning('Structured plan output rejected; retrying once code=%s', error.code)
             return await self._retry_compact_plan_with_llm(messages)
 

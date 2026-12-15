@@ -412,15 +412,17 @@ async def test_intent_inventory_review_uses_only_goal_and_intents_not_steps():
 
 
 @pytest.mark.asyncio
-async def test_intent_inventory_missing_or_unaccounted_fails_closed():
-    from src.services.planning_engine import IntentCoverageError
+async def test_intent_inventory_unaccounted_after_repair_needs_clarification():
+    from src.services.planning_engine import IntentClarification
     engine = PlanningEngine(None)
-    engine._generate_plan_response = AsyncMock(return_value=json.dumps({
-        'covered': True, 'accounted_intents': [], 'missing_requirements': [],
-        'unrequested_intents': [], 'question': None}))
-    with pytest.raises(IntentCoverageError):
-        await engine._review_intent_inventory(TaskRequest(goal='查资源'),
-            [{'id': 'r', 'module': 'resource', 'description': '查资源', 'depends_on': []}], None)
+    intents = [{'id': 'r', 'module': 'resource', 'description': '查资源', 'depends_on': []}]
+    incomplete = {'covered': True, 'accounted_intents': [], 'missing_requirements': [],
+                  'unrequested_intents': [], 'question': None}
+    engine._generate_plan_response = AsyncMock(side_effect=[
+        json.dumps(item) for item in (incomplete, {'intents': intents}, incomplete)])
+    with pytest.raises(IntentClarification):
+        await engine._review_intent_inventory(TaskRequest(goal='查资源'), intents, None)
+    assert engine._generate_plan_response.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -491,10 +493,13 @@ async def test_missing_intent_stops_before_command_retrieval():
         json.dumps({'intents': [{'id': 'r', 'module': 'resource', 'description': '查资源', 'depends_on': []}]}),
         json.dumps({'covered': False, 'accounted_intents': ['r'], 'missing_requirements': ['查权限'],
                     'unrequested_intents': [], 'question': None}),
+        json.dumps({'intents': [{'id': 'r', 'module': 'resource', 'description': '查资源', 'depends_on': []}]}),
+        json.dumps({'covered': False, 'accounted_intents': ['r'], 'missing_requirements': ['查权限'],
+                    'unrequested_intents': [], 'question': '还需要查询哪些权限？'}),
     ])
     result = await engine._plan_task(TaskRequest(goal='查资源和权限'), 7, '19', 'fixture',
                                      skill={'text': 'membership', 'reference': {}})
-    assert result.type == 'planning_failed' and not result.plan
+    assert result.type == 'clarification_needed' and result.question == '还需要查询哪些权限？' and not result.plan
     retriever.retrieve.assert_not_awaited()
 
 
@@ -619,10 +624,13 @@ async def test_false_positive_inventory_cannot_reach_command_retrieval():
         json.dumps({'intents':[{'id':'i','module':'member','description':'李四担任项目咨询实施岗位','depends_on':[]}]}),
         json.dumps({'covered':True,'accounted_intents':['i'],'missing_requirements':[],'unrequested_intents':[],'question':None}),
         json.dumps({'consistent':False,'facts':[],'missing':[]}),
+        json.dumps({'consistent':False,'passages':[],'missing':[], 'question':'请确认岗位由谁担任？'}),
     ])
     result = await engine._plan_task(TaskRequest(goal='刘洋担任项目咨询实施岗位。'), 7, '19', 'fixture',
                                      skill={'text':'membership','reference':{}})
-    assert result.type == 'planning_failed' and not result.plan
+    assert result.type == 'clarification_needed' and not result.plan
+    assert result.question == '请确认岗位由谁担任？'
+    assert engine._generate_plan_response.await_count == 4
     retriever.retrieve.assert_not_awaited()
 
 @pytest.mark.asyncio
