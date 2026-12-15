@@ -26,6 +26,36 @@ VACANCY = 'GET /v2/roles/{id}/members'
 CHECK_MEMBER = 'MCP.membership.list_members'
 
 
+# Each relation has a single producer. Existing executor contracts stay unchanged.
+ROSTER_TYPES = {
+    '组织设置': ('org', [], ['组织名', '上级组织名', '部门或团队']),
+    '岗位设置': ('role', ['组织设置'], ['完整岗位名', '所属组织', '主管或非主管或未说明']),
+    '成员建档': ('member', [], ['姓名', '用户名', '邮箱']),
+    '任职': ('member', ['成员建档', '岗位设置'], ['姓名', '完整岗位名']),
+    '主要归属': ('member', ['成员建档', '组织设置'], ['姓名', '主要组织名']),
+    '附加归属': ('member', ['成员建档', '组织设置'], ['姓名', '附加组织名']),
+}
+
+
+def canonical_rows(action, rows):
+    """Coalesce identical facts, never resolve contradictory identities by last write."""
+    records = {}
+    for row in rows:
+        key = tuple(row) if action in ('任职', '附加归属') else row[0]
+        if key in records and records[key] != row:
+            raise MissingBatchInput(f'请确认“{row[0]}”的{action}，存在不同的资料。')
+        records[key] = row
+    if action != '组织设置':
+        return list(records.values())
+    ordered = []
+    while records:
+        roots = [name for name, row in records.items() if row[1] not in records]
+        if not roots:
+            raise MissingBatchInput('组织的上下级关系存在循环，请确认。')
+        ordered.extend(records.pop(name) for name in roots)
+    return ordered
+
+
 def valid_batch_shape(batch):
     if not isinstance(batch, dict) or set(batch) != {'action', 'rows'}:
         return False

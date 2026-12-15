@@ -27,7 +27,7 @@ from src.services.task_mode_selector import TaskModeSelector
 from src.mcp.registry import MCPRegistry
 
 from src.services.membership_batch_planning import (
-    check_position_list, valid_batch_shape,
+    check_position_list, valid_batch_shape, ROSTER_TYPES, canonical_rows,
     RosterPlan, MissingBatchInput, SUPERVISOR_READ, SUPERVISOR_WRITE, batch_commands as required_contracts, valid_batch,
     missing_roster_inputs, split_roster_reply, fill_roster_reply, position_owner_supported,
 )
@@ -1127,7 +1127,7 @@ class PlanningEngine:
                     objective = await self._prepare_planning_text(original, window, skill=skill)
                     if objective is not original:
                         full_source = (original, window)
-                if reply and objective.conversation_history:
+                if reply and objective.conversation_history and '业务清单' not in _skill_sections(skill)[1]:
                     intents = await self._revise_roster_intents(objective, skill)
                 else:
                     intents = await self._decompose_business_intents(objective, skill) if skill else None
@@ -1158,6 +1158,11 @@ class PlanningEngine:
                 detail = intents[intent_index].get('source_details', {}) if intents else {}
                 roster = detail.get('batch')
                 if roster and (not uses_system or source_types or intents[intent_index].get('global_constraints')):
+                    if '业务清单' in _skill_sections(skill)[1]:
+                        # A source-restricted draft cannot use the system batch contracts.
+                        # Keep the actual targets when switching to ordinary retrieval.
+                        intent_goal += ' ' + json.dumps(roster['rows'], ensure_ascii=False)
+                        intents[intent_index]['description'] = intent_goal
                     detail.pop('batch')
                     roster = None
                 required = required_contracts(roster) if roster else []
@@ -1607,11 +1612,11 @@ class PlanningEngine:
             return request
         retained = []
 
-        async def select(page):
+        async def select(page, recheck=False):
             records = {i: row['source'] for i, row in enumerate(page, 1)}
             messages = [
-                {'role': 'system', 'content': _guide(skill, '长文选句',
-                    '选择相关原句序号。仅返回 JSON {"keep":[1,2],"complete":true}。')},
+                {'role': 'system', 'content': _guide(skill, '长文复筛' if recheck else '长文选句',
+                    '仅返回 JSON {"keep":[],"complete":true}，keep 为相关原句序号数组。')},
                 {'role': 'user', 'content': json.dumps(records, ensure_ascii=False, separators=(',', ':'))}]
             if focus:
                 messages[1]['content'] = json.dumps({'待查意图': focus, '原文': records}, ensure_ascii=False,
@@ -1621,7 +1626,17 @@ class PlanningEngine:
             if (result.get('complete') is not True or not isinstance(keep, list)
                     or any(type(k) is not int or k not in records for k in keep)):
                 raise IntentCoverageError()
-            retained.extend(page[i-1] for i in sorted(set(keep)))
+            chosen = [page[i-1] for i in sorted(set(keep))]
+            # Recheck empty or dense selections once, using smaller windows of
+            # the original evidence (including initially discarded sentences).
+            if (not recheck and '长文复筛' in _skill_sections(skill)[1]
+                    and (not chosen or (len(page) >= 8 and len(chosen) * 2 >= len(page))
+                         or sum(len(r['source']) + 10 for r in chosen) > budget // 2)):
+                width = (len(page) + 3) // 4
+                for offset in range(0, len(page), width):
+                    await select(page[offset:offset + width], True)
+                return
+            retained.extend(chosen)
 
         page, size = [], 0
         for row in evidence:
@@ -1774,7 +1789,10 @@ class PlanningEngine:
                                 '请确认需要处理的业务对象、它们之间的关系以及哪些要求应排除。')
                 raise IntentClarification(question.strip())
             intents[:] = corrected
-        details = [await self._verified_intent_details(request, intent, skill, full_source) for intent in intents]
+        if '业务清单' in _skill_sections(skill)[1]:
+            details = [intent['source_details'] for intent in intents]
+        else:
+            details = [await self._verified_intent_details(request, intent, skill, full_source) for intent in intents]
         if any(d.get('batch', {}).get('action') in ('主要归属', '附加归属') for d in details):
             await self._review_affiliations(request, details, skill)
         for intent, detail in zip(intents, details):
@@ -1783,6 +1801,11 @@ class PlanningEngine:
     async def _inventory_issues(self, request, intents, skill):
         """Check the original objective against compact intentions, without a command plan."""
         proposed = [{k: row[k] for k in ('id', 'description', 'module', 'depends_on')} for row in intents]
+        for item, intent in zip(proposed, intents):
+            batch = intent.get('source_details', {}).get('batch')
+            if batch:
+                item['columns'] = ROSTER_TYPES[batch['action']][2]
+                item['rows'] = batch['rows']
         constraints = intents[0].get('global_constraints', []) if intents else []
         messages = [{'role': 'system', 'content': _guide(skill, '清单复核',
             '核对意图清单，返回 JSON {"covered":true,"accounted_intents":["id"],"missing_requirements":[],"unrequested_intents":[],"question":null}。')},
@@ -1897,21 +1920,28 @@ class PlanningEngine:
                 'Use only the supplied global step numbers in requirements and unrequested_steps. '
                 'Use verification_kind=query only for read-only requests; state for desired writes or state. '
                 'Return JSON {"covered":true,"requirements":[{"requirement":"...",'
-                '"verification_kind":"state|query","steps":[1]}],"missing_requirements":[], '
+                '"verification_kind":"query","steps":[' + str(start + 1) + ']}],"missing_requirements":[], '
                 '"unrequested_steps":[],"question":null}. Account for every supplied step. '
                 'A plan is proposed, not executed. Ask only for genuinely missing business information.')},
                 {'role': 'user', 'content': json.dumps(redact(payload), ensure_ascii=False, cls=DateTimeEncoder)}]
             messages[0]['content'] = _guide(skill, '步骤复核', messages[0]['content'])
             self._add_skill_guidance(messages, skill)
-            raw = await self._generate_plan_response(messages=messages, temperature=0.0,
-                response_format={'type': 'json_object'}, max_tokens=2500)
-            review = GoalCoverageReview.model_validate_json(raw)
             valid = set(range(start + 1, end + 1))
-            referenced = {number for item in review.requirements for number in item.steps}
-            accounted = referenced | set(review.unrequested_steps)
-            if (not referenced <= valid or not set(review.unrequested_steps) <= valid
-                    or (not review.question and accounted != valid)):
-                raise ValueError('Intent coverage references invalid or incomplete steps')
+            for attempt in range(2):
+                raw = await self._generate_plan_response(messages=messages, temperature=0.0,
+                    response_format={'type': 'json_object'}, max_tokens=2500)
+                try:
+                    review = GoalCoverageReview.model_validate(self._parse_plan_json(raw))
+                    referenced = {number for item in review.requirements for number in item.steps}
+                    accounted = referenced | set(review.unrequested_steps)
+                    if not accounted <= valid or (not review.question and accounted != valid):
+                        raise ValueError('Intent coverage references invalid or incomplete steps')
+                    break
+                except ValueError:
+                    if attempt:
+                        raise
+                    messages = messages + [{'role': 'system', 'content': json.dumps(
+                        {'allowed_step_numbers': sorted(valid)}, ensure_ascii=False)}]
             if not review.covered:
                 if not (review.missing_requirements or review.unrequested_steps or review.question):
                     raise ValueError('Intent coverage did not identify its blocker')
@@ -2089,8 +2119,174 @@ class PlanningEngine:
             return await self._decompose_business_intents(request, skill)
         return revised
 
+    async def _source_boundaries(self, sources, skill):
+        messages = [{'role': 'system', 'content': _guide(skill, '原文边界',
+            '只返回 JSON {"roots":[["机构原名","引用名",原句序号]],"vacancies":[["岗位名",原句序号]]}。')},
+            {'role': 'user', 'content': json.dumps(sources, ensure_ascii=False)}]
+
+        def validate(data):
+            roots, vacancies = {}, {}
+            for key, width in [('roots', 3), ('vacancies', 2)]:
+                if not isinstance(data.get(key), list):
+                    raise IntentFormatError(key)
+                for row in data[key]:
+                    if (not isinstance(row, list) or len(row) != width
+                            or any(not isinstance(x, str) or not x.strip() for x in row[:-1])):
+                        raise IntentFormatError(key)
+                    index = _ordinal(row[-1], len(sources), key)
+                    name = row[0]
+                    if name not in sources[index]:
+                        raise IntentFormatError(key)
+                    if key == 'roots':
+                        alias = row[1]
+                        if alias not in (name, '公司') and not any(alias in text for text in sources.values()):
+                            raise IntentFormatError(key)
+                        if (name in roots and roots[name] != alias) or (name not in roots and alias in roots.values()):
+                            raise IntentClarification('请确认各根机构的名称及其对应关系。')
+                        roots[name] = alias
+                    else:
+                        vacancies[name] = index
+            return roots, vacancies
+
+        return await self._checked_intent_response(messages, '核对原文边界', validate)
+
+    async def _business_inventory(self, request, skill, repair):
+        evidence = request._planning_sources or self._source_sentences(request)
+        sources = {n: row['source'] for n, row in enumerate(evidence, 1)}
+        modules = {'成员': 'member', '组织': 'org', '角色': 'role', '资源': 'resource', '权限': 'permission'}
+        contract = ('只返回 JSON {"tables":[],"tasks":[],"global_constraints":[],"unsupported":[]}。'
+                    'tables 为类别名称数组，可选 ' + '、'.join(ROSTER_TYPES) +
+                    '。tasks 每行是 [模块名,业务要求,产出名称,依赖的产出名称,原句序号数组]。'
+                    '所有名称和要求均为字符串。两种清单仅一种非空。')
+        system = _guide(skill, '业务清单', contract)
+        payload = {'原文': sources}
+        if repair:
+            system += '\n' + _guide(skill, '清单修正', '')
+            payload['待核对意见'] = repair
+
+        def classify(data):
+            if not isinstance(data.get('unsupported'), list):
+                raise IntentFormatError('unsupported')
+            if data['unsupported']:
+                raise IntentCoverageError('unsupported')
+            if data.get('question'):
+                raise IntentClarification(str(data['question'])[:300])
+            tables, tasks = data.get('tables'), data.get('tasks')
+            limits = data.get('global_constraints', [])
+            if (not isinstance(tables, list) or not isinstance(tasks, list)
+                    or bool(tables) == bool(tasks) or not isinstance(limits, list)
+                    or any(not isinstance(x, str) or not x.strip() for x in limits)
+                    or any(not isinstance(t, str) or t not in ROSTER_TYPES for t in tables)
+                    or (tables and limits)):
+                raise IntentFormatError('inventory')
+            items, supplied, seen = [], {}, set()
+            for row in tasks:
+                if (not isinstance(row, list) or len(row) != 5 or not all(isinstance(x, str) for x in row[:4])
+                        or row[0] not in modules or not row[1].strip()):
+                    raise IntentFormatError('tasks')
+                module, description, output, need, passages = row
+                signature = tuple(row[:4])
+                if signature in seen:
+                    raise IntentFormatError('tasks.duplicate')
+                seen.add(signature)
+                if (need and need not in supplied) or (output and output in supplied):
+                    raise IntentCoverageError('inconsistent')
+                facts, _ = _source_selection({'consistent': True, 'passages': passages, 'missing': []}, evidence)
+                ident = f'i{len(items)+1}'
+                items.append(dict(id=ident, module=modules[module], description=description,
+                                  depends_on=[supplied[need]] if need else [], global_constraints=limits,
+                                  source_details={'facts': facts, 'missing': []}))
+                if output:
+                    supplied[output] = ident
+            return set(tables), items
+
+        messages = [{'role': 'system', 'content': system},
+                    {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
+        selected, items = await self._checked_intent_response(messages, '识别业务清单', classify)
+        roots, vacancies = {}, {}
+        if selected and '原文边界' in _skill_sections(skill)[1]:
+            roots, vacancies = await self._source_boundaries(sources, skill)
+            if vacancies:
+                selected.add('任职')
+        ids = {}
+        for action, (module, parents, columns) in ROSTER_TYPES.items():
+            if action not in selected:
+                continue
+            batch, facts = await self._inventory_table(action, columns, sources, evidence, skill, repair, roots, vacancies)
+            ids[action] = f'i{len(items)+1}'
+            items.append(dict(id=ids[action], module=module, description=action,
+                              depends_on=[ids[k] for k in parents if k in ids],
+                              source_details={'facts': facts, 'missing': [], 'batch': batch}))
+        return items
+
+    async def _inventory_table(self, action, columns, sources, evidence, skill, repair, roots, vacancies):
+        def extract(data):
+            batch = self._read_batch({'batch': {'action': action, 'rows': data.get('rows')}})
+            if action == '组织设置' and roots and isinstance(batch['rows'], list):
+                children = []
+                for row in batch['rows']:
+                    if isinstance(row, list) and len(row) == 3 and isinstance(row[0], str):
+                        if row[0] in roots or row[0] in roots.values():
+                            if row[1]:
+                                raise IntentClarification('请确认该组织是已有的上级机构还是需要新建的下级组织。')
+                            continue
+                        if isinstance(row[1], str):
+                            row[1] = roots.get(row[1], row[1])
+                    children.append(row)
+                batch['rows'] = children
+            if not valid_batch_shape(batch):
+                raise IntentFormatError('rows')
+            facts, _ = _source_selection({'consistent': True, 'passages': data.get('passages'), 'missing': []}, evidence)
+            if action == '任职' and '原文边界' in _skill_sections(skill)[1]:
+                vacant = {name.removesuffix('岗位'): name for name in vacancies}
+                for person, title in batch['rows']:
+                    key = title.removesuffix('岗位')
+                    if (not person) != (key in vacant):
+                        raise FactDispute('conflicts', {})
+                present = {title.removesuffix('岗位') for person, title in batch['rows'] if not person}
+                batch['rows'].extend(['', name] for key, name in vacant.items() if key not in present)
+                facts = [f for i, f in enumerate(evidence, 1) if f in facts or i in vacancies.values()]
+            # A model may cite just the first sentence of a distributed list.
+            # Recover literal evidence from the same original, never from a draft.
+            if action in ('成员建档', '岗位设置'):
+                names = {row[0] for row in batch['rows']}
+                facts = [f for f in evidence if f in facts or any(name in f['source'] for name in names)]
+            quotes = [f['source'] for f in facts]
+            if not valid_batch(batch, quotes):
+                raise FactDispute('unsupported', {})
+            if action == '岗位设置':
+                for row in batch['rows']:
+                    stem = row[0].removesuffix('岗位')
+                    if stem and stem != row[0] and not any(row[0] in q for q in quotes) and any(stem in q for q in quotes):
+                        row[0] = stem
+                    if row[2] == '普通':
+                        raise IntentFormatError('supervisor')
+                    if not any(position_owner_supported(row[0], row[1], q) for q in quotes):
+                        row[1] = ''
+            batch['rows'] = canonical_rows(action, batch['rows'])
+            return batch, facts
+
+        payload = {'类别': action, '原文': sources}
+        if roots and action == '组织设置':
+            payload['背景机构及引用名'] = roots
+        if repair:
+            payload['待核对遗漏'] = repair['missing_requirements']
+        for attempt in range(2):
+            system = _guide(skill, '资料提取',
+                            f'只返回 JSON {{"passages":[原句序号,...],"rows":[{json.dumps(columns, ensure_ascii=False)}]}}。'
+                            f'每行按以上列顺序填写{action}，使用字符串，不含表头。', recheck=bool(attempt))
+            messages = [{'role': 'system', 'content': system},
+                        {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
+            try:
+                return await self._checked_intent_response(messages, '提取' + action, extract)
+            except FactDispute:
+                if attempt:
+                    raise IntentClarification(f'请确认{action}中的对象与对应关系。') from None
+
     async def _decompose_business_intents(self, request, skill, *, repair=None):
         """Split an objective into ordered business intentions without selecting tools."""
+        if '业务清单' in _skill_sections(skill)[1]:
+            return await self._business_inventory(request, skill, repair)
         from fastapi import HTTPException
         clarifications = [turn.content for turn in request.conversation_history or [] if turn.role == 'user']
         messages = [{'role': 'system', 'content': _guide(skill, '意图拆分',
