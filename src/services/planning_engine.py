@@ -23,6 +23,7 @@ from src.models.command_set import CommandSet
 from src.models.command import Command
 from src.services.membership_llm_client import MembershipChatError, membership_llm_client as llm_client
 from src.services.command_retriever import CommandRetriever
+from src.services.membership_outcomes import describe_effect, positive_id
 from src.services.task_mode_selector import TaskModeSelector
 from src.mcp.registry import MCPRegistry
 
@@ -1017,12 +1018,74 @@ class PlanningEngine:
             raise ValueError('Invalid clarification evidence')
         return False
 
+    @staticmethod
+    def _permission_conflict(steps):
+        """Compare writes across intent boundaries, including any preserved repair prefix."""
+        last = {}
+        revocations = {}
+        for index, step in enumerate(steps, 1):
+            command, params = step.command, step.params
+            if command in ('POST /v2/permissions', 'POST /v2/permissions/grant'):
+                body = params.get('body')
+                if not isinstance(body, dict) or not {'subject_type', 'subject_id', 'resource_id'} <= body.keys():
+                    continue
+                # Keep unresolved step references distinct from literal IDs.
+                key = (body['subject_type'], body['subject_id'], body['resource_id'])
+                action = 'grant'
+            elif (command.startswith('DELETE /v2/') and '/permissions/' in command
+                  or command == 'POST /v2/permissions/revoke'):
+                effect = describe_effect(command, params)
+                if not effect:
+                    # The execution predicates require resolved IDs. Preserve symbolic targets in drafts.
+                    path = params.get('path') or {}
+                    body = params.get('body') or {}
+                    if command == 'DELETE /v2/permissions/{id}' and 'id' in path:
+                        key = ('record', path['id'])
+                    elif command == 'DELETE /v2/roles/{id}/permissions/{permission_id}' and {'id', 'permission_id'} <= path.keys():
+                        key = ('role', path['id'], path['permission_id'])
+                    elif command == 'POST /v2/permissions/revoke' and {'member_id', 'permission_id'} <= body.keys():
+                        key = ('member', body['member_id'], body['permission_id'])
+                    else:
+                        continue
+                elif effect['kind'] != 'permission_revoke':
+                    continue
+                elif 'permission_id' in effect:
+                    key = ('record', effect['permission_id'])
+                elif 'role_id' in effect:
+                    key = ('role', effect['role_id'], effect['resource_id'])
+                else:
+                    key = ('member', effect['member_id'], effect['resource_id'])
+                action = 'revoke'
+            else:
+                continue
+            key = (str(key[0]), *(positive_id(value) or str(value) for value in key[1:]))
+            previous, number = last.get(key, (None, None))
+            if previous == action:
+                return number, index, '对同一授权重复写入'
+            if action == 'revoke':
+                by_record = key[0] == 'record'
+                if (not by_record) in revocations:
+                    return revocations[not by_record], index, '无法确认两种撤销方式针对不同授权'
+                revocations[by_record] = index
+            last[key] = action, index
+        return None
+
+    @classmethod
+    def _permission_conflict_review(cls, steps):
+        conflict = cls._permission_conflict(steps)
+        if conflict:
+            first, second, reason = conflict
+            return GoalCoverageReview(covered=False, unrequested_steps=[second], requirements=[
+                {'requirement': f'步骤 {first} 和 {second} {reason}，请核对授权目标。', 'steps': [first]}])
+
     async def _ensure_goal_coverage(self, request, steps, tenant_id, user_id, auth_token, recovery=None, commands=None, skill=None):
         prefix = [PlanStep(**step) for step in (recovery or {}).get('prefix', [])]
         for attempt in range(self.MAX_GOAL_REVIEW_ROUNDS):
             if recovery is None:
                 request._unapproved_draft = [step.model_dump() for step in steps]
-            review = await self._review_goal_coverage(request, prefix + steps, len(prefix), commands)
+            review = self._permission_conflict_review(prefix + steps)
+            if review is None:
+                review = await self._review_goal_coverage(request, prefix + steps, len(prefix), commands)
             invalid_commands = [index for index, step in enumerate(prefix + steps, 1) if '$.steps[' in step.command]
             if invalid_commands:
                 issue = ('步骤' + str(invalid_commands) + '的命令标识包含动态结果引用，执行器不能解析；'
@@ -1451,7 +1514,7 @@ class PlanningEngine:
 
             # Map plan steps
             steps = []
-            if "plan" in plan_data and plan_data["plan"]:
+            if plan_data.get("plan") and not plan_data.get("question"):
                 for index, s in enumerate(plan_data["plan"], 1):
                     steps.append(PlanStep(**dict(s, step=index)))
             if not intent_batches:
@@ -2096,6 +2159,9 @@ class PlanningEngine:
         if len(intent_batches) != len(spans):
             raise ValueError('Intent coverage boundaries are missing')
         self._verify_member_prechecks(steps)
+        conflict = self._permission_conflict_review(steps)
+        if conflict:
+            return conflict
         for index, step in enumerate(steps):
             if step.command == SUPERVISOR_WRITE and not any(
                     later.command == SUPERVISOR_READ and later.params.get('path') == step.params.get('path')
@@ -3376,7 +3442,7 @@ Do not ask the user to supply or change this tenant, and do not override it with
                 + '；原目标未覆盖事项：' + json.dumps(recovery.get('missing_requirements', []), ensure_ascii=False),
             conversation_history=[turn.model_dump() for turn in request.conversation_history or []],
             user_id=user_id, auth_token=auth_token, context=request.context, skill_reference=request._skill_reference)
-        steps = [PlanStep(**step) for step in repaired.get('plan') or []]
+        steps = [] if repaired.get('question') else [PlanStep(**step) for step in repaired.get('plan') or []]
         goal_review = None
         if steps and not repaired.get('question'):
             steps, goal_review, question = await self._ensure_goal_coverage(request, steps, tenant_id,
