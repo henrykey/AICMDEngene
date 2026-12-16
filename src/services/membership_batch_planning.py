@@ -337,7 +337,7 @@ class RosterPlan:
             if intent.get('check_existing') and write in SEARCH:
                 if write == ORG and target.isdecimal() and ('root', target) not in self.effects:
                     self.effects.add(('root', target))
-                    label = '核对本租户启用的公司根 ' + intent['company'] + '，范围或名称不符即停'
+                    label = '核对本租户已启用的公司及归属路径 ' + intent['company'] + '，范围或名称不符即停'
                     n = add(READ[ORG], label, path={'id':int(target)})
                     requirements.append(dict(requirement=label, verification_kind='query', steps=[n]))
                 label = f'按所属组织核对{name}，仅缺失时创建，已有唯一匹配则停止新建并改为复用，冲突即停'

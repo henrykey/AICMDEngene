@@ -5,6 +5,7 @@ import json
 from json import JSONEncoder
 from datetime import datetime
 import logging
+import httpx
 import re
 from difflib import SequenceMatcher
 from src.models.models import (
@@ -28,7 +29,7 @@ from src.services.task_mode_selector import TaskModeSelector
 from src.mcp.registry import MCPRegistry
 
 from src.services import membership_facts as facts
-from src.services.membership_directory import read_directory
+from src.services.membership_directory import company_paths, read_directory
 from src.services.membership_batch_planning import (
     check_position_list, valid_batch_shape, ROSTER_TYPES, canonical_rows, MEMBER, CHECK_MEMBER,
     RosterPlan, MissingBatchInput, SUPERVISOR_READ, SUPERVISOR_WRITE, batch_commands as required_contracts, valid_batch,
@@ -1284,44 +1285,84 @@ class PlanningEngine:
         await self._check_edited_usernames(request, f, members, defaults, tenant_id, auth_token)
         return members
 
-    async def _bind_company(self, intents, f, members, tenant_id, auth_token):
-        root = await self._company_root(f, tenant_id, auth_token)
-        question = missing_roster_inputs([(intent, []) for intent in intents])
-        fill_roster_reply(intents, question, ({f['company']: root}, members))
-        return intents
+    async def _company_reply(self, request, skill, answer, paths):
+        turns = request.conversation_history or []
+        if (not answer or len(turns) < 2 or turns[-2].role != 'assistant'
+                or '公司归属澄清' not in _skill_sections(skill)[1]):
+            return {}
+        context = {'paths': paths, 'answer': answer, 'question': turns[-2].content}
+        return await self._intent_evidence_response([
+            {'role': 'system', 'content': _guide(skill, '公司归属澄清', '')},
+            {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}])
 
-    async def _company_root(self, f, tenant_id, auth_token):
-        company = f['company']
+    async def _bind_company(self, request, intents, f, members, tenant_id, auth_token, skill, answer):
+        state = request._planning_facts
+        company = state.get('_company_name', f['company'])
         english = f['language'] == 'en'
+        previous = state.get('_company_options')
+        if previous == []:
+            reply = await self._company_reply(request, skill, answer, [])
+            name = reply.get('company')
+            if set(reply) == {'company'} and isinstance(name, str) and name.strip() and name in answer:
+                company = name
         try:
-            facts.require(auth_token and tenant_id)
+            facts.require(auth_token and facts.number(tenant_id))
             client = self.mcp_registry.get_mcp('membership').http_client
             rows = await read_directory(client, 'GET /v2/orgs', auth_token, tenant_id)
-            facts.require(all(facts.number(row.get('tenantId')) == tenant_id and 'parentId' in row
-                              for row in rows))
-            matches = [facts.number(row['id']) for row in rows
-                       if row['parentId'] is None and row.get('type') == 'company'
-                       and row.get('active') is True and not row.get('isTemporary')
-                       and row.get('name') == company]
-        except Exception:
+            options, issues = company_paths(rows, tenant_id, company, f.get('company_scope', {}))
+        except Exception as error:
+            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
+                raise MissingBatchInput(f'No permission to view the directory for {company}.' if english else
+                                        f'当前身份无权查阅“{company}”的组织目录。') from None
             raise MissingBatchInput(
                 f'Cannot verify the organization directory for {company}. Please retry later.' if english else
                 f'暂时无法核实“{company}”的组织目录，请稍后重试。') from None
-        if not matches:
-            raise MissingBatchInput(
-                f'No active top-level company named {company} was found. Please check the company name.' if english else
-                f'未找到名为“{company}”的已启用顶级公司，请核对公司全称和启用状态。')
-        if len(matches) > 1:
-            raise MissingBatchInput(
-                f'Multiple companies are named {company}. Please ask an administrator to distinguish them.' if english else
-                f'存在多家名为“{company}”的公司，请联系管理员核对同名公司。')
-        return str(matches[0])
+
+        state['_company_name'] = company
+        if not options:
+            state['_company_options'] = []
+            if not issues:
+                raise MissingBatchInput(f'No match for {company}. Please check the full name.' if english else
+                                        f'当前租户没有名为“{company}”的组织，请核对全称。')
+            reasons = {'inactive': '公司或上级已停用', 'type': '组织类型不适合作为公司',
+                       'hierarchy': '上下级关系不符或路径不完整'}
+            explanations = {'inactive': 'the company or an ancestor is inactive',
+                            'type': 'the organization type is not eligible',
+                            'hierarchy': 'the hierarchy is incomplete or does not match'}
+            detail = (', '.join(explanations[k] for k in sorted(set(issues))) if english else
+                      '、'.join(reasons[k] for k in sorted(set(issues))))
+            raise MissingBatchInput(f'Found {company}, but {detail}. Please check the organization.' if english else
+                                    f'已找到“{company}”，但{detail}，请核对。')
+
+        paths = [path for _, path in options]
+        if len({tuple(path) for path in paths}) != len(paths):
+            raise MissingBatchInput(f'Companies named {company} share the same path. Please ask an administrator to distinguish them.' if english else
+                                    f'多家“{company}”的组织路径完全相同，请联系管理员核对重名组织。')
+        if previous or len(options) > 1 or (issues and not f.get('company_scope')):
+            choices = [{'id': key, 'path': path} for key, path in options]
+            selected = []
+            if previous == choices:
+                result = await self._company_reply(request, skill, answer, paths)
+                if set(result) == {'path'}:
+                    selected = [item for item in options if item[1] == result['path']]
+            if len(selected) != 1:
+                request._planning_facts['_company_options'] = choices
+                listing = '\n'.join(' → '.join(path) for path in paths)
+                raise MissingBatchInput((f'Which company named {company} do you mean?' if english else
+                                         f'请确认要使用哪一家“{company}”。') + '\n' + listing)
+            options = selected
+        key, path = options[0]
+        question = missing_roster_inputs([(intent, []) for intent in intents])
+        fill_roster_reply(intents, question, ({f['company']: str(key)}, members))
+        for intent in intents:
+            intent['company'] = ' → '.join(path)
+        return intents
 
     async def _business_facts(self, request, skill, tenant_id, answer, auth_token):
         source = request.goal
         try:
             saved = request._planning_facts or {}
-            f = {k: v for k, v in saved.items() if k not in ('_contacts', '_pending', '_username_retry')}
+            f = {k: v for k, v in saved.items() if k not in ('_contacts', '_pending', '_username_retry', '_company_options', '_company_name')}
             if not f or f.get('kind') == 'clarify':
                 content = source
                 if f:
@@ -1399,8 +1440,13 @@ class PlanningEngine:
                     {'role':'user', 'content':json.dumps([sorted(conflicts), excerpts], ensure_ascii=False)}])
                 facts.repair_heads(f, conflicts, result)
                 intents = facts.roster(f, source)
-            members = await self._contacts(request, f, f['people'], saved, skill, answer, tenant_id, auth_token)
-            return await self._bind_company(intents, f, members, tenant_id, auth_token)
+            if '_company_options' in saved:
+                members = saved['_contacts']
+            else:
+                members = await self._contacts(request, f, f['people'], saved, skill, answer, tenant_id, auth_token)
+                request._planning_facts['_contacts'] = members
+                answer = None
+            return await self._bind_company(request, intents, f, members, tenant_id, auth_token, skill, answer)
         except MissingBatchInput:
             raise
         except (ValueError, KeyError, IndexError, TypeError):

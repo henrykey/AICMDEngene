@@ -227,7 +227,13 @@ def fixed_plan(f):
 
 
 def roster(f, source):
-    require(set(f) == {"kind", "language", "company", "units", "posts", "people"})
+    require(set(f) - {"company_scope"} == {"kind", "language", "company", "units", "posts", "people"})
+    if "company_scope" in f:
+        scope = f["company_scope"]
+        require(isinstance(scope, dict) and set(scope) == {"kind", "parent"})
+        require(scope["kind"] in ("any", "independent", "subsidiary", "tenant"))
+        if scope["parent"] != "":
+            evidence(scope["parent"], source)
     root = f["company"]
     evidence(root, source)
     for key, size in [("units", 4), ("posts", 4), ("people", 6)]:

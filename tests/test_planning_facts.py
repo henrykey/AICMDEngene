@@ -26,7 +26,7 @@ def engine_with(*outputs):
     )
     engine._get_existing_orgs = AsyncMock(side_effect=AssertionError("no business reads"))
     async def directory(command, **kwargs):
-        rows = [ROOT] if command == "GET /v2/orgs" else []
+        rows = [MANAGER, ROOT] if command == "GET /v2/orgs" else []
         return {"data": rows, "meta": {"total": len(rows)}}
 
     client = SimpleNamespace(execute=AsyncMock(side_effect=directory))
@@ -34,10 +34,11 @@ def engine_with(*outputs):
     return engine
 
 
-ROOT = dict(id=504, tenantId=1, name="Acme", type="company", parentId=None, active=True)
+MANAGER = dict(id=1, tenantId=1, name="Association", type="container", isTenant=True, parentId=None, active=True)
+ROOT = dict(id=504, isTenant=False, tenantId=1, name="Acme", type="company", parentId=None, active=True)
 
 
-SKILL = {"text": "## 规划阶段指导\n### 业务事实\nextract\n### 关系回查\ncheck\n### 多轮资料\nunderstand reply\n### 指代核对\ncheck reference"}
+SKILL = {"text": "## 规划阶段指导\n### 业务事实\nextract\n### 关系回查\ncheck\n### 多轮资料\nunderstand reply\n### 指代核对\ncheck reference\n### 公司归属澄清\nselect company path"}
 
 
 async def plan(engine, req):
@@ -482,8 +483,8 @@ async def test_declined_confirmation_overrides_mistaken_extraction():
     eng.command_retriever.retrieve.assert_not_awaited()
 
 
-def complete_roster():
-    roster = publisher()
+def complete_roster(**fields):
+    roster = dict(publisher(), **fields)
     for person in roster["people"]:
         person[1:3] = [person[0].lower(), person[0].lower() + "@example.invalid"]
     return engine_with(roster), TaskRequest(goal=SOURCE + " may may@example.invalid jo jo@example.invalid")
@@ -494,7 +495,7 @@ async def test_company_root_reads_all_pages_in_authenticated_scope():
     eng, req = complete_roster()
     execute = eng.mcp_registry.get_mcp("membership").http_client.execute
     execute.side_effect = [
-        {"data": [dict(ROOT, id=9, parentId=504)], "meta": {"total": 2}},
+        {"data": [MANAGER], "meta": {"total": 2}},
         {"data": [ROOT], "meta": {"total": 2}},
     ]
     result = await plan(eng, req)
@@ -507,7 +508,7 @@ async def test_company_root_reads_all_pages_in_authenticated_scope():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rows", [
-    [], [dict(ROOT, active=False)], [dict(ROOT, name="Acme West")], [dict(ROOT, parentId=2)],
+    [MANAGER, ROOT, dict(ROOT, id=505)], [], [dict(ROOT, active=False)], [dict(ROOT, name="Acme West")], [dict(ROOT, parentId=2)],
     [dict(ROOT, type="dept")], [ROOT, dict(ROOT, id=505)], [dict(ROOT, tenantId=2)],
     [dict(ROOT, isTemporary=True)], [ROOT, dict(ROOT, tenantId=2, id=506)],
 ])
@@ -555,7 +556,7 @@ async def test_plain_reply_accounts_for_pinyin_collisions_and_manual_override():
 
     async def directory(command, **kwargs):
         assert kwargs["tenant_id"] == 1 and kwargs["auth_token"] == "fixture"
-        rows = [ROOT] if command == "GET /v2/orgs" else [
+        rows = [MANAGER, ROOT] if command == "GET /v2/orgs" else [
             dict(id=1, username="linfeng"), dict(id=2, username="linfeng1")
         ]
         return dict(data=rows, meta=dict(total=len(rows)))
@@ -607,7 +608,7 @@ async def test_taken_edit_asks_only_for_replacement_and_retains_email_after_rest
     async def lookup(command, params, tenant_id, auth_token):
         assert tenant_id == 1 and auth_token == "fixture"
         if command == "GET /v2/orgs":
-            return dict(data=[ROOT], meta=dict(total=1))
+            return dict(data=[MANAGER, ROOT], meta=dict(total=2))
         rows = [dict(id=90, username="used", tenantId=1)] if params["query"]["keyword"] == "used" else []
         return dict(data=rows, meta=dict(total=len(rows)))
 
@@ -753,3 +754,163 @@ async def test_invalid_extraction_does_not_erase_an_earlier_answer():
         assert res.task_state == "waiting_user" and not res.plan
         res = await service.plan(TaskRequest(goal=text, taskId=res.task_id, taskRevision=res.task_revision), ACTOR, planner)
     assert [s.params["email"] for s in res.plan if s.command == MEMBER] == ["may@example.invalid", "j@example.invalid"]
+
+def company_directory(eng, rows):
+    client = eng.mcp_registry.get_mcp("membership").http_client
+    async def lookup(command, **kwargs):
+        assert command in ("GET /v2/orgs", "GET /v2/members")
+        assert kwargs["tenant_id"] == 1 and kwargs["auth_token"] == "fixture"
+        data = rows if command == "GET /v2/orgs" else []
+        return dict(data=data, meta=dict(total=len(data)))
+    client.execute.side_effect = lookup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manager, parent", [
+    (dict(MANAGER, type="tenant"), 1), (MANAGER, 504),
+])
+async def test_subsidiary_binds_below_correct_business_tree(manager, parent):
+    eng, req = complete_roster()
+    rows = [manager, dict(ROOT, id=19, parentId=parent)]
+    if parent != 1:
+        rows.append(dict(ROOT, name="West"))
+    company_directory(eng, rows)
+    result = await plan(eng, req)
+    assert result.type == "plan_ready" and result.plan[0].params["path"]["id"] == 19
+    assert next(s for s in result.plan if s.command.endswith(".create_org")).params["parent_id"] == 19
+
+
+@pytest.mark.asyncio
+async def test_single_tree_publisher_with_team_and_readbacks():
+    from pathlib import Path
+    from src.models.models import ConversationMessage
+
+    goal = json.loads((Path(__file__).parent / "fixtures/publisher_roster_clarification.json").read_text())[0]["goal"]
+    f = dict(kind="roster", language="zh", company="青岚出版社",
+             units=[["编辑部", "青岚出版社", "dept", "编辑部主任"], ["发行部", "青岚出版社", "dept", "发行部主任"],
+                    ["版权部", "青岚出版社", "dept", "版权部主任"], ["童书团队", "编辑部", "team", "童书团队负责人"],
+                    ["渠道团队", "发行部", "team", "渠道团队负责人"]],
+             posts=[["编辑部主任", "编辑部", "head", ["林岚"]], ["发行部主任", "发行部", "head", ["顾遥"]],
+                    ["版权部主任", "版权部", "head", []], ["童书团队负责人", "童书团队", "head", ["何青"]],
+                    ["渠道团队负责人", "渠道团队", "head", ["顾遥"]], ["校对员", "编辑部", "other", ["沈乐", "许宁"]]],
+             people=[["林岚", "", "", "编辑部", [], ["编辑部主任"]],
+                     ["顾遥", "", "", "发行部", ["渠道团队"], ["发行部主任", "渠道团队负责人"]],
+                     ["何青", "", "", "童书团队", [], ["童书团队负责人"]],
+                     ["沈乐", "", "", "编辑部", [], ["校对员"]], ["许宁", "", "", "版权部", ["编辑部"], ["校对员"]]])
+    contacts = {person[0]: f"staff{i}@example.invalid" for i, person in enumerate(f["people"])}
+    eng = engine_with(f, delta(*[[name, "email", "set", email, email] for name, email in contacts.items()]))
+    company_directory(eng, [dict(MANAGER, type="tenant", name="青岚出版社")])
+    req = TaskRequest(goal=goal)
+    first = await plan(eng, req)
+    assert first.type == "clarification_needed" and all(name in first.question for name in contacts)
+    req.conversation_history = [ConversationMessage(role="assistant", content=first.question),
+                                ConversationMessage(role="user", content="，".join(k + "用" + v for k,v in contacts.items()))]
+    result = await plan(eng, req)
+    assert result.type == "plan_ready" and result.goal_review.covered
+    assert result.plan[0].params["path"]["id"] == 1
+    creations = [(i, s) for i, s in enumerate(result.plan) if s.command.endswith(".create_org")]
+    assert len(creations) == 5
+    refs = {"青岚出版社": 1}
+    parents = {unit: parent for unit, parent, *_ in f["units"]}
+    for i, step in creations:
+        name = step.params["name"]
+        assert step.params["parent_id"] == refs[parents[name]]
+        assert result.plan[i+1].command == "GET /v2/orgs/{id}"
+        refs[name] = f"$.steps[{i}].response.id"
+        assert result.plan[i+1].params["path"]["id"] == refs[name]
+    assert {s.params["full_name"]: s.params["email"] for s in result.plan if s.command == MEMBER} == contacts
+    assert sum(s.command == SUPERVISOR_WRITE for s in result.plan) == 5
+    assert sum(s.command == ASSIGN for s in result.plan) == 6
+
+
+@pytest.mark.asyncio
+async def test_path_clarification_keeps_confirmed_staff():
+    from src.models.models import ConversationMessage
+    eng = engine_with(publisher(), delta(["May", "email", "set", "m@example.invalid", "m@example.invalid"],
+                                         ["Jo", "email", "set", "j@example.invalid", "j@example.invalid"]),
+                      {"path": ["West", "Acme"]})
+    company_directory(eng, [MANAGER, ROOT, dict(ROOT, name="West", id=5), dict(ROOT, id=6, parentId=5)])
+    req = TaskRequest(goal=SOURCE)
+    first = await plan(eng, req)
+    for reply in ["May m@example.invalid and Jo j@example.invalid", "Use the one under West"]:
+        req.conversation_history = [ConversationMessage(role="assistant", content=first.question),
+                                    ConversationMessage(role="user", content=reply)]
+        first = await plan(eng, req)
+        if "May" in reply:
+            assert "West" in first.question and "504" not in first.question
+    assert first.type == "plan_ready" and first.plan[0].params["path"]["id"] == 6
+    assert [s.params["email"] for s in first.plan if s.command == MEMBER] == ["m@example.invalid", "j@example.invalid"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row, reason", [
+    (dict(ROOT, active=False), "inactive"), (dict(ROOT, type="dept"), "type"),
+    (dict(ROOT, parentId=1), "hierarchy"), (dict(ROOT, name="Other"), "No match"),
+    (dict(ROOT, status="inactive"), "inactive"), (dict(ROOT, id=999999), "type"),
+    (dict(ROOT, parentId=504), "hierarchy"), (dict(ROOT, tenantId=2), "retry"),
+])
+async def test_directory_differences_stop_planning(row, reason):
+    eng, req = complete_roster()
+    company_directory(eng, [MANAGER, row])
+    result = await plan(eng, req)
+    assert not result.plan and reason in result.question and "504" not in result.question
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,parent,expected", [("independent", "", 504), ("subsidiary", "West", 6),
+                                                  ("subsidiary", "East", None)])
+async def test_explicit_company_relationship(kind, parent, expected):
+    eng, req = complete_roster(company_scope=dict(kind=kind, parent=parent))
+    req.goal += f" Use the {kind} company" + (f" under {parent}." if parent else ".")
+    company_directory(eng, [MANAGER, ROOT, dict(ROOT, name="West", id=5), dict(ROOT, id=6, parentId=5)])
+    result = await plan(eng, req)
+    if expected:
+        assert result.plan[0].params["path"]["id"] == expected
+    else:
+        assert result.type == "clarification_needed" and not result.plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, diagnostic", [(403, "permission"), (503, "retry")])
+async def test_directory_read_failure_is_not_absence(status, diagnostic):
+    import httpx
+    eng, req = complete_roster()
+    eng.mcp_registry.get_mcp("membership").http_client.execute.side_effect = httpx.HTTPStatusError(
+        "private", request=httpx.Request("GET", "https://example.invalid"), response=httpx.Response(status))
+    result = await plan(eng, req)
+    assert not result.plan and diagnostic in result.question and "private" not in result.question
+
+
+@pytest.mark.asyncio
+async def test_stale_choice_cannot_bind_to_replacement_company():
+    from src.models.models import ConversationMessage
+    eng, req = complete_roster()
+    rows = [MANAGER, ROOT, dict(ROOT, name="West", id=5), dict(ROOT, id=6, parentId=5)]
+    company_directory(eng, rows)
+    first = await plan(eng, req)
+    req.conversation_history = [ConversationMessage(role="assistant", content=first.question),
+                                ConversationMessage(role="user", content="The subsidiary of West")]
+    company_directory(eng, rows[:-1] + [dict(ROOT, id=7, parentId=5)])
+    result = await plan(eng, req)
+    assert not result.plan and "West" in result.question
+    assert eng._generate_plan_response.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["North Press", "Other"])
+async def test_corrected_company_must_be_in_reply_and_directory(replacement):
+    from src.models.models import ConversationMessage
+    eng, req = complete_roster()
+    directory = [MANAGER, dict(ROOT, name="North Press"), dict(ROOT, name="Other", id=505)]
+    company_directory(eng, directory)
+    first = await plan(eng, req)
+    assert "No match" in first.question
+    eng._generate_plan_response.side_effect = [json.dumps({"company": replacement})]
+    req.conversation_history = [ConversationMessage(role="assistant", content=first.question),
+                                ConversationMessage(role="user", content="Sorry, I meant North Press.")]
+    result = await plan(eng, req)
+    if replacement == "North Press":
+        assert result.type == "plan_ready" and result.plan[0].params["path"]["id"] == 504
+        assert [s.params["email"] for s in result.plan if s.command == MEMBER] == ["may@example.invalid", "jo@example.invalid"]
+    else:
+        assert not result.plan
