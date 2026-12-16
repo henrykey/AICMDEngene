@@ -38,7 +38,7 @@ async def test_activation_preserves_profile_and_all_affiliations(change):
     current=dict(profile,status='active');org=dict(row)
     if change=='profile':current['email']='changed@example.invalid'
     if change=='org':org['org_id']=12
-    client.execute.side_effect=[current,{'data':[org]},{'data':[org]}]
+    client.execute.side_effect=[current,{'data':[org]},{'data':[org]}, {'data':[current],'meta':{'total':1}}]
     result=await verifier.observe(dict(effect,**before))
     assert (result['status']=='verified') is (change is None)
     if change is None:assert result['preserved_orgs_hash']==before['activation_orgs_hash']

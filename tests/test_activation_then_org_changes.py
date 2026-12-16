@@ -38,3 +38,22 @@ def test_active_filter_cannot_hide_other_inactive_affiliations():
     read=SimpleNamespace(step_number=2,status='success',command='GET /v2/members/{id}/orgs',request_data={'path':{'id':41},'query':{'active':True}},response_data={'data':[row]},execution_id='exec')
     check={'step':1,'kind':'org_removal','status':'verified','member_id':41,'target_id':900,'tenant_id':7,'execution_id':'exec','remaining_orgs_hash':affiliation_hash([row,hidden])}
     assert not link_readback_evidence([source,read],[check],7)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status,identity', [('suspended',41), ('active',42), (None,41), ('active',41)])
+async def test_activation_requires_same_active_identity_in_tenant_directory(status, identity):
+    from tests.test_organization_lifecycle_outcomes import fixture
+    state, verifier = fixture()
+    original = verifier.client.execute.side_effect
+
+    async def read(command, params, **context):
+        if command == 'GET /v2/members':
+            assert context['tenant_id'] == 7 and params['query']['keyword'] == 'test_41'
+            return {'data':[dict(state['members'][41], id=identity, status=status)], 'meta':{'total':1}}
+        return await original(command, params, **context)
+
+    verifier.client.execute.side_effect = read
+    effect = {'kind':'member_status','member_id':41,'expected':{'status':'active'},
+              'activation_org_change_steps':[2]}
+    result = await verifier.observe(effect)
+    assert (result['status']=='verified') is (status=='active' and identity==41)

@@ -58,13 +58,48 @@ def number(value):
     return int(value)
 
 
+def missing_identity(f):
+    return [field for field in ("username", "email") if not f.get(field)]
+
+
+def identity_question(f):
+    missing = missing_identity(f)
+    if f["language"] == "en":
+        return f"Please provide {f['name']}'s " + " and ".join(missing) + "."
+    labels = {"username": "用户名", "email": "邮箱"}
+    return f"请补充{f['name']}的" + "和".join(labels[k] for k in missing) + "。"
+
+
+def check_identity(fields, text, *, name=None):
+    """Only accept identifiers evidenced by this turn, independently of the other fields."""
+    login, email = fields.get("username"), fields.get("email")
+    if email:
+        evidence(email, text)
+        require(re.fullmatch(r"[^\s@]+@[^\s@]+", email))
+    if login:
+        evidence(login, text)
+        remaining = text.replace(email, " ") if email else text
+        if name:
+            remaining = remaining.replace(name, " ", 1)
+        if login not in remaining:
+            return {**fields, "username": ""}
+    return fields
+
+
+def fill_identity(f, values, answer):
+    require(isinstance(values, dict) and values and values.keys() <= set(missing_identity(f)))
+    require(all(isinstance(value, str) and value.strip() for value in values.values()))
+    return {**f, **check_identity(values, answer)}
+
+
 def setup(f, source, tenant):
     require(set(f) == set("kind language tenant name username email org role relation activate user".split()))
     require(all(isinstance(f[k], list) and len(f[k]) == 2 for k in ("org", "role")))
     require(f["activate"] is True and f["user"] is True and f["relation"] in ("primary", "secondary"))
     require(number(f["tenant"]) == int(tenant))
     name, login, email = f["name"], f["username"], f["email"]
-    for value in (name, login, email, f["org"][1], f["role"][1], "User"):
+    require(isinstance(login, str) and isinstance(email, str))
+    for value in (name, f["org"][1], f["role"][1], "User"):
         evidence(value, source)
     for value in (f["tenant"], f["org"][0], f["role"][0]):
         require(re.search(r"(?<![0-9])" + str(number(value)) + r"(?![0-9])", source))
@@ -84,7 +119,8 @@ def setup(f, source, tenant):
                 source,
             )
         )
-    member_create_payload(login, email, full_name=name)
+    if not missing_identity(f):
+        member_create_payload(login, email, full_name=name)
     return [
         dict(
             id="setup",

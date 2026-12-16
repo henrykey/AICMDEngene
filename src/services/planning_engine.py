@@ -1135,7 +1135,24 @@ class PlanningEngine:
             if f['kind'] == 'list':
                 return facts.directories(f)
             if f['kind'] == 'onboard':
-                return facts.setup(f, source, tenant_id)
+                f = {'username': '', 'email': '', **f}
+                if answer:
+                    try:
+                        if answer.lstrip().startswith('{'):
+                            values = facts.document(answer)
+                        else:
+                            values = await self._intent_evidence_response([
+                                {'role': 'system', 'content': _guide(skill, '单人补录', '')},
+                                {'role': 'user', 'content': json.dumps({
+                                    'fields': facts.missing_identity(f), 'answer': answer}, ensure_ascii=False)}])
+                        f = facts.fill_identity(f, values, answer)
+                    except (ValueError, TypeError, IntentFormatError):
+                        raise MissingBatchInput(facts.identity_question(f)) from None
+                else:
+                    f = facts.check_identity(f, source, name=f['name'])
+                intents = facts.setup(f, source, tenant_id)
+                request._planning_facts = f if facts.missing_identity(f) else None
+                return intents
             intents = facts.roster(f, source)
             conflicts = facts.disputed(f)
             if conflicts:
@@ -1201,7 +1218,8 @@ class PlanningEngine:
                              and not command_set_names and not request._prior_draft)
                 if use_facts and request._planning_facts and history and history[-1].role == 'user':
                     answer = history[-1].content.strip()
-                    if answer.startswith('{') or '---|---|---|---|---|---' in answer:
+                    if (request._planning_facts.get('kind') == 'onboard'
+                            or answer.startswith('{') or '---|---|---|---|---|---' in answer):
                         structured = await self._business_facts(request, skill, tenant_id, answer)
                     else:
                         request._planning_facts = None
@@ -2246,6 +2264,8 @@ class PlanningEngine:
 
     async def _plan_each_intent(self, intent_batches, tenant_id, request, skill):
         """Build a single existing-format plan from ordered, scoped intent drafts."""
+        if request._planning_facts and request._planning_facts.get('kind') == 'onboard':
+            return {'question': facts.identity_question(request._planning_facts), 'plan': [], 'confidence': 0.0}
         question = missing_roster_inputs(intent_batches)
         if question and request._planning_facts:
             question = facts.form(request._planning_facts)

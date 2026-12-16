@@ -278,3 +278,89 @@ async def test_review_rejects_changed_deterministic_draft(mutation):
     with pytest.raises(ValueError):
         await review()
     engine._generate_plan_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("login,email", [("", ""), ("alex", ""), ("", "alex@example.invalid")])
+async def test_onboard_asks_only_for_missing_fields_and_preserves_goal(login, email):
+    from src.models.models import ConversationMessage
+
+    source = "租户7给新员工小明建档，激活为普通User，主归属部门81（设计部），分配已有角色63（设计师）。"
+    if login:
+        source += "用户名" + login
+    if email:
+        source += "邮箱" + email
+    f = dict(
+        kind="onboard",
+        language="zh",
+        name="小明",
+        username=login,
+        email=email,
+        tenant="7",
+        org=["81", "设计部"],
+        role=["63", "设计师"],
+        relation="primary",
+        activate=True,
+        user=True,
+    )
+    eng = engine_with(f)
+    req = TaskRequest(goal=source)
+    first = await eng._plan_task(req, 7, "actor", "fixture", SKILL)
+    assert first.type == "clarification_needed" and not first.plan and "小明" in first.question
+    assert ("用户名" in first.question) == (not login)
+    assert ("邮箱" in first.question) == (not email)
+    supplied = {k: v for k, v in dict(username="alex", email="alex@example.invalid").items() if not f[k]}
+    for payload in [dict(supplied, role=["89", "Other"]), supplied]:
+        req.conversation_history = [
+            ConversationMessage(role="assistant", content=first.question),
+            ConversationMessage(role="user", content=json.dumps(payload)),
+        ]
+        result = await eng._plan_task(req, 7, "actor", "fixture", SKILL)
+        if "role" in payload:
+            assert not result.plan and result.type == "clarification_needed"
+        else:
+            assert result.type == "plan_ready"
+            assert next(s.params for s in result.plan if s.command == MEMBER) == dict(
+                full_name="小明", username="alex", email="alex@example.invalid"
+            )
+    assert eng._generate_plan_response.await_count == 1
+    eng._get_existing_orgs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_onboard_partial_replies_cannot_reuse_email_prefix_or_replace_known_values():
+    from tests.test_task_lifecycle import setup, ACTOR
+
+    service, _ = setup()
+    goal = "租户7新建小明，激活为普通User，主归属部门81（设计部），分配已有角色63（设计师）。"
+    f = dict(
+        kind="onboard",
+        language="zh",
+        name="小明",
+        tenant="7",
+        org=["81", "设计部"],
+        role=["63", "设计师"],
+        relation="primary",
+        activate=True,
+        user=True,
+    )
+    eng = engine_with(f, {"email": "alex@example.invalid", "username": "alex"}, {"username": "staff_b"})
+    skill = {"text": SKILL["text"] + "\n### 单人补录\nextract missing fields"}
+
+    async def planner(req):
+        return await eng._plan_task(req, 7, "actor", "fixture", skill)
+
+    result = await service.plan(TaskRequest(goal=goal), ACTOR, planner)
+    assert result.task_state == "waiting_user"
+    tid = result.task_id
+    for reply in ("邮箱是alex@example.invalid", '{"email":"replacement@example.invalid"}', "用户名是staff_b"):
+        result = await service.plan(
+            TaskRequest(goal=reply, taskId=tid, taskRevision=result.task_revision), ACTOR, planner
+        )
+        if reply != "用户名是staff_b":
+            assert not result.plan and "用户名" in result.question and "邮箱" not in result.question
+    assert result.task_state == "awaiting_confirmation"
+    assert next(s.params for s in result.plan if s.command == MEMBER) == dict(
+        username="staff_b", email="alex@example.invalid", full_name="小明"
+    )
+    assert eng._generate_plan_response.await_count == 3

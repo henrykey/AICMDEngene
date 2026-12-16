@@ -889,6 +889,15 @@ class MembershipOutcomeVerifier:
                 if member_roles_hash(roles) != effect['activation_roles_hash']:
                     return {'status': 'role_preservation_mismatch'}
                 result['preserved_roles_hash'] = effect['activation_roles_hash']
+            # Profile status is global. The directory computes the effective status in this tenant.
+            if effect['kind'] == 'member_status' and effect['expected'].get('status') == 'active':
+                username = profile.get('username')
+                if not isinstance(username, str) or not username.strip():
+                    return {'status': 'missing_member_identity'}
+                matches = await self.members(username)
+                if (len(matches) != 1 or positive_id(matches[0].get('id')) != effect['member_id']
+                        or matches[0].get('status') != profile['status']):
+                    return {'status': 'tenant_status_mismatch'}
             return result
         if effect['kind'] == 'org_removal':
             rows = await self.affiliations(effect['member_id'], active_only=False)
