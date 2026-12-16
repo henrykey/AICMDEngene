@@ -343,12 +343,17 @@ def describe_mcp_effect(command, params):
         return None
     path, target_key, queries = mapping[command]
     allowed = {'id', 'member_id', target_key, 'auth_token', 'tenant_id'} | queries
+    if path == 'orgs':
+        allowed.add('relation_type')
     if set(params) - allowed:
         return None
     member, target = positive_id(params.get('member_id')), positive_id(params.get(target_key))
     if member is None or target is None:
         return None
-    return describe_effect(f'POST /v2/members/{{id}}/{path}', {'path': {'id': member}, 'body': {target_key: target}})
+    body = {target_key: target}
+    if params.get('relation_type') is not None:
+        body['relation_type'] = params['relation_type']
+    return describe_effect(f'POST /v2/members/{{id}}/{path}', {'path': {'id': member}, 'body': body})
 
 
 class MembershipOutcomeVerifier:

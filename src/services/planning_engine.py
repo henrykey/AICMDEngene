@@ -27,7 +27,7 @@ from src.services.task_mode_selector import TaskModeSelector
 from src.mcp.registry import MCPRegistry
 
 from src.services.membership_batch_planning import (
-    check_position_list, valid_batch_shape, ROSTER_TYPES, canonical_rows,
+    check_position_list, valid_batch_shape, ROSTER_TYPES, canonical_rows, MEMBER, CHECK_MEMBER,
     RosterPlan, MissingBatchInput, SUPERVISOR_READ, SUPERVISOR_WRITE, batch_commands as required_contracts, valid_batch,
     missing_roster_inputs, split_roster_reply, fill_roster_reply, position_owner_supported,
 )
@@ -1511,13 +1511,21 @@ class PlanningEngine:
                     if not 1 <= len(names) <= len(selected):
                         reason = 'selection_outside_budget'
                     elif intent:
-                        # The MCP association tool cannot specify primary vs secondary.
                         companions = []
+                        if (MEMBER in names or 'POST /v2/members' in names) and not (
+                                CHECK_MEMBER in names or 'GET /v2/members' in names):
+                            for lookup in (CHECK_MEMBER, 'GET /v2/members'):
+                                if lookup in inventory and inventory[lookup].get('available') is not False:
+                                    companions.append(lookup)
+                                    break
                         if SUPERVISOR_WRITE in names:
                             companions.append(SUPERVISOR_READ)
-                        if 'MCP.membership.assign_member_to_org' in names:
-                            companions.append('POST /v2/members/{id}/orgs')
-                        org_writes = {'MCP.membership.assign_member_to_org', 'POST /v2/members/{id}/orgs'}
+                        assign_org = 'MCP.membership.assign_member_to_org'
+                        if assign_org in names:
+                            schema = inventory[assign_org].get('input_schema') or {}
+                            if 'relation_type' not in schema.get('properties', {}):
+                                companions.append('POST /v2/members/{id}/orgs')
+                        org_writes = {assign_org, 'POST /v2/members/{id}/orgs'}
                         if org_writes.intersection(names) and 'MCP.membership.get_member_orgs' not in names:
                             companions.append('GET /v2/members/{id}/orgs')
                         for name in companions:
@@ -1886,10 +1894,85 @@ class PlanningEngine:
                     or sorted(rows) != sorted(proposed)):
                 raise IntentCoverageError()
 
+    @staticmethod
+    def _missing_member_checks(command, params, searches):
+        """Consume earlier directory searches once, in proposal order."""
+        if command in (CHECK_MEMBER, 'GET /v2/members'):
+            value = (params.get('search') if command == CHECK_MEMBER
+                     else (params.get('query') or {}).get('keyword'))
+            if isinstance(value, str) and value.strip():
+                searches.add(value)
+        elif command in (MEMBER, 'POST /v2/members'):
+            body = params if command == MEMBER else params.get('body') or {}
+            for field in ('username', 'email'):
+                value = body.get(field)
+                if not isinstance(value, str) or not value.strip() or '$.steps[' in value:
+                    raise ValueError(f'Invalid member duplicate check value for {field}')
+                if value in searches:
+                    searches.remove(value)
+                else:
+                    yield field, value
+
+    @classmethod
+    def _verify_member_prechecks(cls, steps):
+        searches = set()
+        for step in steps:
+            for field, _ in cls._missing_member_checks(step.command, step.params, searches):
+                raise ValueError(f'Missing member duplicate check for {field}')
+
+    @classmethod
+    def _complete_member_prechecks(cls, draft, commands, start, searches, tenant_id):
+        # Rebase only this draft. Later intentions receive the final global indexes.
+        lookup = next((c['command'] for c in commands if c['command'] in (CHECK_MEMBER, 'GET /v2/members')
+                       and c.get('available') is not False), None)
+        result, indexes = [], {}
+        # A single-object lookup fails for a new identity. Replace only lookups
+        # for that identity; a reference to a removed result must fail closed.
+        pending, obsolete = {}, set()
+        for index, row in enumerate(draft, start):
+            params = row.get('params') or {}
+            if row['command'] in ('MCP.membership.get_member_id', 'MCP.membership.get_member'):
+                if params.get('query') and not params.get('member_id') and 'members' not in params:
+                    pending.setdefault(params['query'], []).append(index)
+            elif row['command'] in (MEMBER, 'POST /v2/members'):
+                body = params if row['command'] == MEMBER else params.get('body') or {}
+                for field in ('username', 'email'):
+                    obsolete.update(pending.pop(body.get(field), []))
+
+        def rebase(value):
+            if isinstance(value, dict):
+                return {k: rebase(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [rebase(v) for v in value]
+            refs = cls._intent_references(value)
+            if not refs or refs[0] < start:
+                return value
+            if refs[0] not in indexes:
+                raise ValueError('Intent references an unavailable or unrelated step')
+            return f'$.steps[{indexes[refs[0]]}]' + value.split(']', 1)[1]
+
+        for index, row in enumerate(draft, start):
+            if index in obsolete:
+                continue
+            params = row.get('params') or {}
+            for field, value in cls._missing_member_checks(row['command'], params, searches):
+                if not lookup:
+                    raise ValueError('Missing member duplicate check contract')
+                query = ({'search': value} if lookup == CHECK_MEMBER else
+                         {'query': {'keyword': value}, 'headers': {'X-Tenant-ID': tenant_id}})
+                label = '用户名' if field == 'username' else '邮箱'
+                result.append(dict(command=lookup, params=query, description=f'核对新成员的{label}是否重复'))
+            if obsolete or len(result) != index - start:
+                row = dict(row, params=rebase(params))
+            indexes[index] = start + len(result)
+            result.append(row)
+        return result
+
     async def _review_intent_slices(self, intent_batches, spans, steps, skill):
         """Review each intent independently and retain global step numbers for the existing verifier."""
         if len(intent_batches) != len(spans):
             raise ValueError('Intent coverage boundaries are missing')
+        self._verify_member_prechecks(steps)
         for index, step in enumerate(steps):
             if step.command == SUPERVISOR_WRITE and not any(
                     later.command == SUPERVISOR_READ and later.params.get('path') == step.params.get('path')
@@ -2063,6 +2146,7 @@ class PlanningEngine:
         confidence = 1.0
         risks = []
         intent_steps = {}
+        searches = set()
         intent_spans = []
         ancestors = {}
         roster = RosterPlan()
@@ -2094,9 +2178,11 @@ class PlanningEngine:
             if not isinstance(draft, list) or not draft:
                 raise ValueError('Intent did not produce a plan')
             allowed = {command['command'] for command in commands}
+            if any(not isinstance(row, dict) or row.get('command') not in allowed for row in draft):
+                raise ValueError('Intent selected a command outside its retrieved contracts')
+            if CHECK_MEMBER in allowed or 'GET /v2/members' in allowed:
+                draft = self._complete_member_prechecks(draft, commands, first_index, searches, tenant_id)
             for row in draft:
-                if not isinstance(row, dict) or row.get('command') not in allowed:
-                    raise ValueError('Intent selected a command outside its retrieved contracts')
                 step = PlanStep(**dict(row, step=len(steps) + 1))
                 question = await self._check_resource_identity(step, intent, steps, skill)
                 if question:
@@ -2134,6 +2220,22 @@ class PlanningEngine:
         risk = max(risks, key=lambda item: rank.get(item.get('level'), 2)) if risks else None
         return {'plan': steps, 'confidence': confidence, 'question': None, 'risk_assessment': risk,
                 'intent_spans': intent_spans}
+
+    @classmethod
+    def _draft_reference_errors(cls, draft, first_index, prior_indexes):
+        errors = []
+        for index, row in enumerate(draft, first_index):
+            try:
+                refs = cls._intent_references(row.get('params'))
+            except ValueError:
+                invalid = 'malformed'
+            else:
+                invalid = sorted({ref for ref in refs
+                                  if ref not in prior_indexes and not first_index <= ref < index})
+            if invalid:
+                errors.append({'step': index + 1, 'command': row['command'], 'invalid_indexes': invalid,
+                               'earlier_local_indexes': list(range(first_index, index))})
+        return errors
 
     async def _draft_intent(self, intent, commands, tenant_id, skill, first_index, prior):
         intent_goal = intent['description']
@@ -2182,8 +2284,17 @@ class PlanningEngine:
             invalid = [first_index + i for i, row in enumerate(draft, 1)
                        if isinstance(row, dict) and (not isinstance(row.get('command'), str)
                                                     or row['command'] not in allowed)]
-            if draft and not invalid:
-                return data
+            if draft and not invalid and all(isinstance(row, dict) for row in draft):
+                prior_indexes = {item['result_index'] for item in prior}
+                errors = self._draft_reference_errors(draft, first_index, prior_indexes)
+                if not errors:
+                    return data
+                if attempt:
+                    raise ValueError('Intent references an unavailable or unrelated step')
+                feedback = {'reference_errors': errors, 'allowed_prior_indexes': sorted(prior_indexes),
+                            'retry': 'Return only the corrected current intention using valid zero-based references.'}
+                messages = messages + [{'role': 'system', 'content': json.dumps(feedback)}]
+                continue
             if attempt:
                 return data  # The caller rejects an empty or out-of-scope draft.
             issue = f'Steps {invalid}: command outside current commands' if invalid else 'Empty plan'
@@ -2409,6 +2520,59 @@ class PlanningEngine:
 
         return await self._checked_intent_response(messages, '核对原文边界', validate)
 
+    async def _bind_inventory_links(self, tasks, items, sources, skill):
+        # A later name collision must not redirect an already bound dependency.
+        outputs, duplicates, unresolved = {}, set(), set()
+        prior_producers = []
+        for n, (_, _, output, need, _) in enumerate(tasks, 1):
+            prior_producers.append(tuple(outputs.get(need, ())))
+            if need and need not in outputs:
+                unresolved.add(need)
+            if output:
+                if output in outputs:
+                    duplicates.add(output)
+                outputs.setdefault(output, []).append(n)
+        if duplicates or unresolved:
+            if '依赖修正' not in _skill_sections(skill)[1]:
+                raise IntentCoverageError('inconsistent')
+            messages = [{'role': 'system', 'content': _guide(skill, '依赖修正',
+                         '只返回 JSON {"links":[[行号,产出名称,依赖名称]]}。行号从 1 开始，名称为字符串。')},
+                        {'role': 'user', 'content': json.dumps({
+                            '原文': sources, '任务': dict(enumerate(tasks, 1)),
+                            '重名': sorted(duplicates), '未找到前序产出': sorted(unresolved)
+                        }, ensure_ascii=False)}]
+            repair = await self._intent_evidence_response(messages, retry_format=False)
+            changes = repair.get('links')
+            if set(repair) != {'links'} or not isinstance(changes, list) or not changes:
+                raise IntentCoverageError('inconsistent')
+            tasks = [row.copy() for row in tasks]
+            changed = set()
+            for row in changes:
+                if (not isinstance(row, list) or len(row) != 3 or type(row[0]) is not int
+                        or not 1 <= row[0] <= len(tasks) or row[0] in changed
+                        or not all(isinstance(v, str) and v == v.strip() for v in row[1:])):
+                    raise IntentCoverageError('inconsistent')
+                n, output, need = row
+                changed.add(n)
+                old_output, old_need = tasks[n - 1][2:4]
+                if output != old_output and not ((old_output in duplicates and output)
+                                                 or (not old_output and output in unresolved)):
+                    raise IntentCoverageError('inconsistent')
+                if need != old_need and (not need or old_need not in duplicates | unresolved):
+                    raise IntentCoverageError('inconsistent')
+                tasks[n - 1][2:4] = [output, need]
+
+        supplied = {}
+        for n, (item, task, candidates) in enumerate(zip(items, tasks, prior_producers), 1):
+            output, need = task[2:4]
+            parent = supplied.get(need)
+            if ((need and not parent) or (output and output in supplied)
+                    or (candidates and parent not in candidates)):
+                raise IntentCoverageError('inconsistent')
+            item['depends_on'] = [items[parent - 1]['id']] if parent else []
+            if output:
+                supplied[output] = n
+
     async def _business_inventory(self, request, skill, repair):
         evidence = request._planning_sources or self._source_sentences(request)
         sources = {n: row['source'] for n, row in enumerate(evidence, 1)}
@@ -2438,30 +2602,26 @@ class PlanningEngine:
                     or any(not isinstance(t, str) or t not in ROSTER_TYPES for t in tables)
                     or (tables and limits)):
                 raise IntentFormatError('inventory')
-            items, supplied, seen = [], {}, set()
+            items, seen = [], set()
             for row in tasks:
                 if (not isinstance(row, list) or len(row) != 5 or not all(isinstance(x, str) for x in row[:4])
                         or row[0] not in modules or not row[1].strip()):
                     raise IntentFormatError('tasks')
-                module, description, output, need, passages = row
+                module, description, _, _, passages = row
                 signature = tuple(row[:4])
                 if signature in seen:
                     raise IntentFormatError('tasks.duplicate')
                 seen.add(signature)
-                if (need and need not in supplied) or (output and output in supplied):
-                    raise IntentCoverageError('inconsistent')
                 facts, _ = _source_selection({'consistent': True, 'passages': passages, 'missing': []}, evidence)
                 ident = f'i{len(items)+1}'
                 items.append(dict(id=ident, module=modules[module], description=description,
-                                  depends_on=[supplied[need]] if need else [], global_constraints=limits,
-                                  source_details={'facts': facts, 'missing': []}))
-                if output:
-                    supplied[output] = ident
-            return set(tables), items
+                                  global_constraints=limits, source_details={'facts': facts, 'missing': []}))
+            return set(tables), items, tasks
 
         messages = [{'role': 'system', 'content': system},
                     {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
-        selected, items = await self._checked_intent_response(messages, '识别业务清单', classify)
+        selected, items, tasks = await self._checked_intent_response(messages, '识别业务清单', classify)
+        await self._bind_inventory_links(tasks, items, sources, skill)
         roots, vacancies = {}, {}
         if selected and '原文边界' in _skill_sections(skill)[1]:
             roots, vacancies = await self._source_boundaries(sources, skill)

@@ -116,3 +116,32 @@ async def test_unsupported_member_filter_never_broadens_the_read(server):
     result = await server.execute_tool('list_members', org_id=12, auth_token='caller', tenant_id=7)
     assert result.is_error and result.data['failure']['dispatched'] is False
     server.http_client.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize('relation', [None, 'primary', 'secondary', 'guest', 'external'])
+async def test_affiliation_type_preserves_explicit_request_or_omission(server, relation):
+    from src.services.membership_outcomes import describe_mcp_effect
+    params = {'member_id': '41', 'org_id': '12'}
+    expected = {'org_id': '12'}
+    if relation is not None:
+        params['relation_type'] = expected['relation_type'] = relation
+    server.http_client.execute.return_value = {'org_id': 12, 'relation_type': relation or 'primary'}
+    result = await server.execute_tool('assign_member_to_org', **params, auth_token='caller', tenant_id=7)
+    assert not result.is_error
+    server.http_client.execute.assert_awaited_once_with(
+        command='POST /v2/members/{member_id}/orgs', auth_token='caller', tenant_id=7,
+        params={'path': {'member_id': '41'}, 'body': expected})
+    assert result.data['relation_type'] == (relation or 'primary')
+    effect = describe_mcp_effect('MCP.membership.assign_member_to_org', params)
+    assert effect['expected'] == dict(expected, org_id=12)
+    prop = server.get_tool('assign_member_to_org').input_schema['properties']['relation_type']
+    assert set(prop['enum']) == {'primary', 'secondary', 'guest', 'external'}
+    assert 'default' not in prop
+
+
+@pytest.mark.parametrize('relation', ['PRIMARY', '', 'invalid'])
+async def test_invalid_affiliation_type_rejected_before_lookup(server, relation):
+    result = await server.execute_tool('assign_member_to_org', member_id='41', org_query='Example',
+                                       relation_type=relation, auth_token='caller', tenant_id=7)
+    assert result.is_error
+    server.http_client.execute.assert_not_awaited()

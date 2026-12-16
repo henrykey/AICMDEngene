@@ -270,3 +270,44 @@ async def test_unit_evidence_with_omitted_label_requires_literal_owner(text, exp
     engine = planner({'basis': [[1, 'unit', '']]})
     await engine._check_owner_evidence(rows, {1: text}, {1: {1}}, inventory_skill('岗位所属依据'))
     assert rows[0][1] == expected
+
+
+LINK_SKILL = {'text': SKILL['text'] + '### 依赖修正\nrepair links only\n'}
+BROKEN = dict(TABLES, tables=[], tasks=[
+    ['组织', '查甲', '部门', '', [1]],
+    ['组织', '查乙', '部门', '', [1]],
+    ['成员', '加入乙', '', '部门', [1]],
+    ['角色', '为该成员任职', '', '人员', [1]],
+], global_constraints=['不得删除'])
+
+
+@pytest.mark.asyncio
+async def test_inventory_repairs_only_broken_bindings_and_reviews_result():
+    engine = planner(BROKEN, {'links': [[2, '乙', ''], [3, '人员', '乙']]},
+                     {'covered': True, 'accounted_intents': ['i1', 'i2', 'i3', 'i4'],
+                      'unrequested_intents': [], 'missing_requirements': [], 'question': None})
+    items = await engine._decompose_business_intents(GOAL, LINK_SKILL)
+    assert [i['depends_on'] for i in items] == [[], [], ['i2'], ['i3']]
+    assert [i['description'] for i in items] == [row[1] for row in BROKEN['tasks']]
+    assert all(i['global_constraints'] == ['不得删除'] for i in items)
+    await engine._review_intent_inventory(GOAL, items, LINK_SKILL)
+    assert engine._generate_plan_response.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('links', [[], [[2, '乙', ''], [3, '人员', '']], [[2, '乙', ''], [3, '人员', '人员']],
+                                    [[True, '乙', '']], [[2, '乙', '', '改目标']]])
+async def test_inventory_bad_binding_repair_stops_after_one_attempt(links):
+    engine = planner(BROKEN, {'links': links})
+    with pytest.raises(IntentCoverageError):
+        await engine._decompose_business_intents(GOAL, LINK_SKILL)
+    assert engine._generate_plan_response.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_dependency_repair_cannot_redirect_a_previously_unique_link():
+    tasks = [['组织', '甲', '部门', '', [1]], ['组织', '乙', '另一部门', '', [1]],
+             ['成员', '加入甲', '', '部门', [1]], ['组织', '丙', '部门', '', [1]]]
+    engine = planner(dict(TABLES, tables=[], tasks=tasks), {'links': [[3, '', '另一部门'], [4, '丙', '']]})
+    with pytest.raises(IntentCoverageError):
+        await engine._decompose_business_intents(GOAL, LINK_SKILL)

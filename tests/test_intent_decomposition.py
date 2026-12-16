@@ -203,11 +203,14 @@ async def test_intent_cannot_reference_an_unrelated_prior_result():
         json.dumps({'confidence': 1, 'plan': [{'description': 'read A', 'command': 'GET /a', 'params': {}}]}),
         json.dumps({'confidence': 1, 'plan': [{'description': 'read B', 'command': 'GET /b',
                                                'params': {'id': '$.steps[0].response.id'}}]}),
+        json.dumps({'plan': [{'description': 'retry B', 'command': 'GET /b',
+                              'params': {'id': '$.steps[0].response.id'}}]}),
     ])
     batches = [({'id': 'a', 'description': 'A', 'depends_on': []}, [{'command': 'GET /a'}]),
                ({'id': 'b', 'description': 'B', 'depends_on': []}, [{'command': 'GET /b'}])]
     with pytest.raises(ValueError, match='unrelated'):
         await engine._plan_each_intent(batches, 7, TaskRequest(goal='A and B'), None)
+    assert engine._generate_plan_response.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -784,6 +787,10 @@ async def test_membership_org_assignment_can_select_explicit_relation_and_read_i
     selected = await PlanningEngine(None)._select_retrieved_commands(
         '设置主要部门', ['设置归属'], {'raw_candidates': rows, 'prompt_candidates': rows}, intent=True)
     assert {row['command'] for row in selected} == {row['command'] for row in rows}
+    rows[0]['input_schema'] = {'properties': {'relation_type': {'enum': ['primary', 'secondary']}}}
+    selected = await PlanningEngine(None)._select_retrieved_commands(
+        '设置主要部门', ['设置归属'], {'raw_candidates': rows, 'prompt_candidates': rows}, intent=True)
+    assert selected == [rows[0], rows[2]]
 
 
 @pytest.mark.asyncio
@@ -886,3 +893,147 @@ async def test_following_intent_is_context_only_not_an_extra_contract(monkeypatc
     assert proposal['query_contracts'] == [{'query': 'A', 'commands': ['GET /a']}]
     assert proposal['commands'] == [{'command': 'GET /a'}]
     assert retrieve.await_args_list[0].kwargs['search_queries'] == ['A']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad', ['wrong', 'missing', 'late', 'exact', 'different_member'])
+async def test_member_prechecks_cannot_be_approved_by_step_numbers_alone(bad):
+    from src.models.models import PlanStep
+    email = 'alex@example.invalid'
+    check = ('MCP.membership.list_members', {'search': 'alex'})
+    second = ('GET /v2/members', {'query': {'keyword': email}})
+    create = ('MCP.membership.create_member', {'username': 'alex', 'email': email})
+    rows = {'wrong': [check, check, create], 'missing': [check, create],
+            'late': [check, create, second],
+            'exact': [check, ('MCP.membership.get_member_id', {'query': 'alex', 'match_fields': ['email']}), create],
+            'different_member': [check, second, create, ('POST /v2/members', {
+                'body': {'username': 'ben', 'email': 'ben@example.invalid'}})]}[bad]
+    steps = [PlanStep(step=i, command=cmd, description='op', params=params)
+             for i, (cmd, params) in enumerate(rows, 1)]
+    engine = PlanningEngine(None)
+    engine._generate_plan_response = AsyncMock(return_value=json.dumps({'covered': True, 'requirements': [
+        {'requirement': 'all', 'steps': list(range(1, len(rows) + 1))}]}))
+    with pytest.raises(ValueError, match='duplicate check'):
+        await engine._review_intent_slices([({'id': 'x', 'description': 'onboard'}, [])],
+                                           [{'start': 0, 'end': len(rows)}], steps, None)
+    engine._generate_plan_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('http', [True, False])
+async def test_creation_accepts_exact_search_values_from_prior_intent(http):
+    from src.models.models import PlanStep
+    identity = {'username': 'sample', 'email': 'sample@example.invalid'}
+    steps = [
+        PlanStep(step=1, command='MCP.membership.list_members', description='login', params={'search': 'sample'}),
+        PlanStep(step=2, command='GET /v2/members', description='mail', params={'query': {'keyword': identity['email']}}),
+        PlanStep(step=3, command='POST /v2/members' if http else 'MCP.membership.create_member',
+                 description='add', params={'body': identity} if http else identity)]
+    engine = PlanningEngine(None)
+    engine._generate_plan_response = AsyncMock(side_effect=[json.dumps({'covered': True, 'requirements': [
+        {'requirement': 'ok', 'steps': numbers}]}) for numbers in ([1, 2], [3])])
+    batches = [({'id': 'a', 'description': 'check'}, []),
+               ({'id': 'b', 'description': 'create', 'depends_on': ['a']}, [])]
+    review = await engine._review_intent_slices(batches, [{'start': 0, 'end': 2}, {'start': 2, 'end': 3}], steps, None)
+    assert review.covered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('existing', [0, 1, 2])
+async def test_insert_member_searches_preserves_steps_spans_and_nested_references(existing):
+    from src.models.models import PlanStep
+    engine = PlanningEngine(None)
+    search, create = 'MCP.membership.list_members', 'MCP.membership.create_member'
+    identity = {'username': 'alex', 'email': 'alex@example.invalid'}
+
+    def step(command, **params):
+        return dict(command=command, params=params, description=command)
+
+    rows = [step(search, search=value) for value in list(identity.values())[:existing]]
+    rows += [step(create, **identity), step('GET /detail',
+             refs=['$.steps[0].response.id', {'id': f'$.steps[{1 + existing}].response.id'}])]
+    engine._draft_intent = AsyncMock(side_effect=[
+        {'plan': [step('GET /org')]}, {'plan': rows},
+        {'plan': [step('GET /roles', id='$.steps[3].response.id')]}])
+    batches = [({'id': 'a', 'depends_on': []}, [{'command': 'GET /org'}]),
+               ({'id': 'b', 'depends_on': ['a']}, [{'command': x} for x in (search, create, 'GET /detail')]),
+               ({'id': 'c', 'depends_on': ['b']}, [{'command': 'GET /roles'}])]
+    result = await engine._plan_each_intent(batches, 1, TaskRequest(goal='onboard'), None)
+    steps = [PlanStep(**s) for s in result['plan']]
+    assert [s.step for s in steps] == list(range(1, 7))
+    assert [s.params['search'] for s in steps[1:3]] == list(identity.values())
+    assert steps[3].params == identity
+    assert steps[4].params['refs'] == ['$.steps[0].response.id', {'id': '$.steps[3].response.id'}]
+    assert engine._draft_intent.await_args.args[-1][3]['command'] == create
+    assert result['intent_spans'] == [{'start': 0, 'end': 1}, {'start': 1, 'end': 5}, {'start': 5, 'end': 6}]
+    engine._verify_member_prechecks(steps)
+
+
+@pytest.mark.asyncio
+async def test_member_search_companion_comes_from_retrieval_within_budget(monkeypatch):
+    from src.services.planning_engine import llm_client
+    monkeypatch.setattr(llm_client, 'generate_response', AsyncMock(return_value='{"command_ids":[1]}'))
+    rows = [{'command': 'MCP.membership.create_member'}, {'command': 'MCP.membership.list_members'}]
+    for budget in (1, 2):
+        result = await PlanningEngine(None)._select_retrieved_commands('create', ['create'],
+            {'raw_candidates': rows, 'prompt_candidates': rows[:budget]}, intent=True)
+        assert result == rows[:budget]
+
+
+def test_insert_member_searches_replaces_unreferenced_single_member_checks():
+    rows = [{'command': 'MCP.membership.get_member_id', 'params': {'query': 'new', 'match_fields': [key]}}
+            for key in ('username', 'email')]
+    rows.append({'command': 'POST /v2/members', 'params': {'body': {'username': 'new', 'email': 'a@example.invalid'}}})
+    commands = [{'command': 'GET /v2/members'}]
+    fixed = PlanningEngine._complete_member_prechecks(rows, commands, 0, set(), 8)
+    assert [s['command'] for s in fixed] == ['GET /v2/members'] * 2 + ['POST /v2/members']
+    assert [s['params']['query']['keyword'] for s in fixed[:2]] == ['new', 'a@example.invalid']
+    assert all(s['params']['headers'] == {'X-Tenant-ID': 8} for s in fixed[:2])
+    rows.append({'command': 'GET /other', 'params': {'id': '$.steps[0].response.member_id'}})
+    with pytest.raises(ValueError):
+        PlanningEngine._complete_member_prechecks(rows, commands, 0, set(), 8)
+
+
+@pytest.mark.parametrize('invalid', ['missing', 'disabled', 'future', 'dynamic'])
+def test_insert_member_searches_fails_closed(invalid):
+    body = {'username': 'new', 'email': 'a@example.invalid'}
+    rows = [{'command': 'MCP.membership.create_member', 'params': body}]
+    commands = [] if invalid == 'missing' else [{'command': 'MCP.membership.list_members', 'available': invalid != 'disabled'}]
+    if invalid == 'future':
+        rows.append({'command': 'GET /other', 'params': {'id': '$.steps[1].response.id'}})
+    if invalid == 'dynamic':
+        body['email'] = '$.steps[0].response.email'
+    with pytest.raises(ValueError):
+        PlanningEngine._complete_member_prechecks(rows, commands, 0, set(), 8)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad', ['$.steps[1].response.id', '$.steps[3].response.id',
+                                 '$.steps[9].response.id', '$.steps[bad].response.id'])
+async def test_reference_retry_only_redrafts_current_group_with_scoped_indexes(bad):
+    engine = PlanningEngine(None)
+
+    def row(name, **params):
+        return dict(description=name, command='GET /' + name, params=params)
+
+    batches = [({'id': name, 'description': name, 'depends_on': deps}, [{'command': 'GET /' + name}])
+               for name, deps in [('member', []), ('hidden', []), ('roles', ['member'])]]
+    good = row('roles', body=[{'id': '$.steps[2].response.id'}])
+    engine._generate_plan_response = AsyncMock(side_effect=[json.dumps({'plan': rows}) for rows in [
+        [row('member', private='prior-marker')], [row('hidden')],
+        [row('roles'), row('roles', body=[{'id': bad, 'private': 'draft-marker'}])],
+        [row('roles', id='$.steps[0].response.id'), good]]])
+    result = await engine._plan_each_intent(batches, 1, TaskRequest(goal='review'), None)
+    calls = engine._generate_plan_response.await_args_list
+    assert len(calls) == 4
+    retry = calls[-1].kwargs['messages']
+    assert retry[:-1] == calls[-2].kwargs['messages']
+    assert all(s not in str(retry) for s in ('GET /hidden', 'prior-marker', 'draft-marker'))
+    feedback = json.loads(retry[-1]['content'])
+    assert feedback['allowed_prior_indexes'] == [0]
+    assert feedback['reference_errors'][0]['step'] == 4
+    assert feedback['reference_errors'][0]['earlier_local_indexes'] == [2]
+    assert result['plan'][0]['params'] == {'private': 'prior-marker'}
+    assert result['plan'][3]['params'] == good['params']
+    assert [s['step'] for s in result['plan']] == [1, 2, 3, 4]
+    assert result['intent_spans'][-1] == {'start': 2, 'end': 4}

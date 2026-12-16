@@ -22,6 +22,7 @@ from ..services.llm_client import llm_client
 logger = logging.getLogger(__name__)
 
 _UNSET = object()
+_ORG_RELATION_TYPES = ("primary", "secondary", "guest", "external")
 
 
 class MembershipMCPServer(BaseMCPServer):
@@ -1139,8 +1140,8 @@ class MembershipMCPServer(BaseMCPServer):
         # Assign member to organization tool
         self.register_tool(Tool(
             name="assign_member_to_org",
-            description="Assign a member to an organization unit by IDs or by member/org query",
-            semantic_description="将成员加入组织。支持直接传 member_id/org_id，也支持按成员名称和组织名称自动解析后完成关联。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 只建立成员组织归属，未显式设置类型时使用API默认secondary；不授予资源访问权，也不建立部门范围鉴权隔离。",
+            description="Assign a member to an organization unit by IDs or queries, optionally specifying relation_type",
+            semantic_description="将成员加入组织。支持直接传 member_id/org_id，也支持按成员名称和组织名称自动解析后完成关联。 业务副作用：包含写入或会话变更，成功后需核对实际结果，超时或中断不能盲目重放。 权限：沿用可信调用身份及目标租户，由Membership对应端点执行授权检查；工具标签和tenant_id参数不授予权限。 只建立成员组织归属。按要求指定主归属、附加归属、访客或外部成员；未指定时省略 relation_type，由 Membership 保留已有类型或确定新归属的默认类型。指定新主归属会将原主归属转为附加归属；不授予资源访问权，也不建立部门范围鉴权隔离。",
             use_cases=[
                 "把成员加入组织",
                 "根据自然语言指定成员和组织完成关联",
@@ -1162,6 +1163,11 @@ class MembershipMCPServer(BaseMCPServer):
                     "org_id": {
                         "type": "string",
                         "description": "Organization unit ID"
+                    },
+                    "relation_type": {
+                        "type": "string",
+                        "enum": list(_ORG_RELATION_TYPES),
+                        "description": "Explicit affiliation type. Omit to let Membership determine the type."
                     },
                     "member_query": {
                         "type": "string",
@@ -3353,10 +3359,13 @@ class MembershipMCPServer(BaseMCPServer):
         org_query: Optional[str] = None,
         auth_token: Optional[str] = _UNSET,
         tenant_id: Optional[int] = _UNSET,
+        relation_type: Optional[str] = None,
     ) -> ToolResult:
         """Assign a member to an organization unit."""
         dispatched = False
         try:
+            if relation_type is not None and relation_type not in _ORG_RELATION_TYPES:
+                raise ValueError("Invalid organization affiliation type")
             effective_token = self._execution_token(auth_token)
             effective_tenant = self._execution_tenant(tenant_id)
 
@@ -3386,6 +3395,8 @@ class MembershipMCPServer(BaseMCPServer):
             )
 
             payload = {"org_id": resolved_org_id}
+            if relation_type is not None:
+                payload["relation_type"] = relation_type
             params = {
                 "path": {
                     "member_id": resolved_member_id
