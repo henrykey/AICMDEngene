@@ -57,6 +57,25 @@ class CommandRetriever:
         missing = [inventory[name] for name in MEMBER_READBACK_COMMANDS if name in inventory and name not in present]
         return candidates + missing
 
+    @staticmethod
+    def _grant_contracts(candidates, inventory, source_types):
+        if not inventory or (source_types and 'command' not in source_types):
+            return candidates
+        names = {row['command'] for row in candidates if row.get('sourceName') == LIBRARY_NAME}
+        needed = []
+        if names.intersection({'POST /v2/permissions', 'POST /v2/permissions/grant',
+                               'POST /v2/roles/{id}/permissions'}):
+            needed.extend(['POST /v2/permissions', 'GET /v2/permissions'])
+        elif names.intersection({'GET /v2/roles/{id}/permissions', 'GET /v2/permissions/{id}'}):
+            needed.append('GET /v2/permissions')
+        if 'POST /v2/permissions/check' in names:
+            needed.append('POST /v2/authz/check')
+        if needed and 'GET /api/v1/resources/{systemCode}' in names:
+            needed.append('GET /v2/resources')
+        return candidates + [inventory[name] for name in needed if name not in names and name in inventory
+                             and inventory[name]['sourceType'] == 'command'
+                             and inventory[name].get('available') is not False]
+
     def _supplement_membership_commands(self, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if not any(str(candidate.get("command", "")).startswith("MCP.membership.") for candidate in candidates):
             return candidates
@@ -214,6 +233,7 @@ class CommandRetriever:
             raise ValueError(f"DocIntel top score below threshold: {top_score}")
 
         raw_candidates = self._ensure_member_readbacks(raw_candidates, inventory)
+        raw_candidates = self._grant_contracts(raw_candidates, inventory, source_types)
         supplemented = self._supplement_membership_commands(raw_candidates)
         if inventory:
             supplemented = [inventory.get(command['command'], command) for command in supplemented

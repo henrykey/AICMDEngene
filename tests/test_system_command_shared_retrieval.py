@@ -150,3 +150,37 @@ def test_rebuild_never_combines_equal_source_names_from_different_tenants():
     assert asyncio.run(service.rebuild_from_mongo()) == 2
     batches = [call.args[0] for call in service.sync_commands.call_args_list]
     assert [{item['tenant_id'] for item in batch} for batch in batches] == [{7}, {8}]
+
+
+@pytest.mark.parametrize('types,available,expected', [
+    (None, True, ['POST /v2/permissions', 'GET /v2/permissions']),
+    (['command'], False, ['GET /v2/permissions']),
+    (['mcp_tool'], True, []),
+])
+def test_grant_contracts_supplement_only_eligible_published_hits(types, available, expected):
+    _, command, hit, library, client = fixtures()
+    legacy = 'POST /v2/roles/{id}/permissions'
+    command['command'] = hit['metadata']['command'] = legacy
+    library.commands.return_value += [
+        dict(command, command='POST /v2/permissions', available=available),
+        dict(command, command='GET /v2/permissions'),
+    ]
+    result = asyncio.run(CommandRetriever(client, system_library=library).retrieve(
+        'grant', 7, auth_token='session', source_types=types, source_names=['membership']))
+    assert [c['command'] for c in result['raw_candidates'] if c['command'] != legacy] == expected
+
+
+@pytest.mark.parametrize('hit_name,companion', [
+    ('GET /v2/roles/{id}/permissions', 'GET /v2/permissions'),
+    ('POST /v2/permissions/check', 'POST /v2/authz/check'),
+])
+def test_permission_readbacks_preserve_scope_and_never_supplement_a_write(hit_name, companion):
+    def contract(name):
+        return {'command': name, 'sourceName': LIBRARY_NAME, 'sourceType': 'command'}
+    inventory = {n: contract(n) for n in (hit_name, companion, 'POST /v2/permissions')}
+    candidates = [inventory[hit_name]]
+    result = CommandRetriever._grant_contracts(candidates, inventory, None)
+    assert result == candidates + [inventory[companion]]
+    assert CommandRetriever._grant_contracts(result, inventory, None) == result
+    foreign = [dict(candidates[0], sourceName='other')]
+    assert CommandRetriever._grant_contracts(foreign, inventory, None) == foreign

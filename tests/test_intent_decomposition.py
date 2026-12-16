@@ -1109,3 +1109,20 @@ def test_dependency_distinguishes_requested_id_from_name_search(kind):
     lookup = _dependency_step({'description': 'find', 'command': f'MCP.membership.lookup_{kind}',
                                'params': {'query': 'Design'}}, 3)
     assert lookup['query'] == 'Design' and 'requested_id' not in lookup
+
+
+@pytest.mark.asyncio
+async def test_rerank_exposes_grant_contract_fields_without_schemas(monkeypatch):
+    from src.services.planning_engine import llm_client
+    rows = [{'command': command, 'summary': 'Grant', 'parameters': [
+        {'name': 'X-Tenant-ID', 'in': 'header'},
+        {'name': field, 'in': 'body', 'schema': {'example': 'sensitive'}},
+    ]} for command, field in [('POST /v2/roles/{id}/permissions', 'permission_ids'),
+                              ('POST /v2/permissions', 'rwx_mask')]]
+    model = AsyncMock(return_value='{"command_ids":[2]}')
+    monkeypatch.setattr(llm_client, 'generate_response', model)
+    await PlanningEngine(None)._select_retrieved_commands(
+        'grant', ['grant'], {'raw_candidates': rows, 'prompt_candidates': rows}, intent=True)
+    catalog = json.loads(model.await_args.kwargs['messages'][-1]['content'])['numbered_catalog']
+    assert [r[3] for r in catalog] == [['permission_ids'], ['rwx_mask']]
+    assert 'sensitive' not in str(catalog)

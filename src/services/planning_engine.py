@@ -1558,10 +1558,18 @@ class PlanningEngine:
         if not raw or (len(raw) == 1 and not per_query):
             return selected
         inventory = {row['command']: row for row in raw}
-        catalog = {'numbered_catalog': [
-            [index, name, row.get('summary') or row.get('description')]
-            for index, (name, row) in enumerate(inventory.items(), 1)
-        ]} if intent else {
+        if intent:
+            numbered = []
+            for index, (name, row) in enumerate(inventory.items(), 1):
+                entry = [index, name, row.get('summary') or row.get('description')]
+                # Disambiguate similarly titled permission operations without expanding schemas.
+                if '/permissions' in name or name == 'POST /v2/authz/check':
+                    fields = [p['name'] for p in row.get('parameters') or []
+                              if p.get('in') in ('body', 'query', 'path') and p.get('name')]
+                    if fields:
+                        entry.append(fields)
+                numbered.append(entry)
+        catalog = {'numbered_catalog': numbered} if intent else {
             'catalog_columns': ['command', 'summary', 'description'],
             'retrieved_catalog': [[name, row.get('summary'), row.get('description')] for name, row in inventory.items()],
             'numbered_catalog': list(enumerate(inventory, 1)),
