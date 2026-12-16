@@ -364,3 +364,95 @@ async def test_onboard_partial_replies_cannot_reuse_email_prefix_or_replace_know
         username="staff_b", email="alex@example.invalid", full_name="小明"
     )
     assert eng._generate_plan_response.await_count == 3
+
+
+CONFIRM_SKILL = {"text": SKILL["text"] + """
+### 撤权编号确认
+{"suffixes":["授权记录编号"],"question":"您是要撤销编号为 {id} 的授权吗？"}
+### 撤权对象核对
+check answer
+"""}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,expected", [("是", 817), ("不是，改为编号 912", 912)])
+async def test_clarification_binds_same_task_without_execution(reply, expected):
+    from tests.test_task_lifecycle import setup, ACTOR
+
+    service, _ = setup()
+    question = "您是要撤销编号为 817 的授权吗？"
+    eng = engine_with(dict(kind="clarify", question=question),
+                      dict(kind="revoke_record", language="zh", record_id=expected), {"confirmed": True})
+
+    async def planner(req):
+        return await eng._plan_task(req, 7, "actor", "fixture", CONFIRM_SKILL)
+
+    initial = await service.plan(TaskRequest(goal="删除授权记录编号817"), ACTOR, planner)
+    assert initial.task_state == "waiting_user" and initial.question == question and not initial.plan
+    eng.command_retriever.retrieve.assert_not_awaited()
+    result = await service.plan(TaskRequest(goal=reply, taskId=initial.task_id, taskRevision=1), ACTOR, planner)
+    assert result.task_id == initial.task_id and result.task_revision == 2
+    assert result.task_state == "awaiting_confirmation" and not result.execution_id
+    assert [(s.command, s.params["path"]) for s in result.plan] == [
+        ("DELETE /v2/permissions/{id}", {"id": expected})]
+    messages = eng._generate_plan_response.await_args_list[1].kwargs["messages"]
+    assert question in str(messages) and reply in str(messages)
+
+
+@pytest.mark.asyncio
+async def test_negative_answer_does_not_confirm_old_target():
+    from tests.test_task_lifecycle import setup, ACTOR
+
+    service, _ = setup()
+    eng = engine_with(dict(kind="clarify", question="撤销编号为 817 的授权吗？"),
+                      dict(kind="clarify", question="请提供正确的授权编号。"),
+                      dict(kind="revoke_record", language="zh", record_id=912), {"confirmed": True})
+
+    async def planner(req):
+        return await eng._plan_task(req, 7, "actor", "fixture", CONFIRM_SKILL)
+
+    result = await service.plan(TaskRequest(goal="删除授权记录编号817"), ACTOR, planner)
+    for reply in ["不是", "编号 912"]:
+        assert result.task_state == "waiting_user" and not result.plan
+        result = await service.plan(TaskRequest(goal=reply, taskId=result.task_id,
+            taskRevision=result.task_revision), ACTOR, planner)
+    assert result.plan[0].params["path"]["id"] == 912 and not result.execution_id
+
+
+@pytest.mark.asyncio
+async def test_clear_record_id_must_have_exact_user_evidence():
+    for number in (817, 81):
+        eng = engine_with(dict(kind="revoke_record", language="en", record_id=number))
+        result = await eng._plan_task(TaskRequest(goal="Delete permission grant number 817."), 7, "actor", "fixture", CONFIRM_SKILL)
+        assert bool(result.plan) == (number == 817)
+        if number == 81:
+            eng.command_retriever.retrieve.assert_not_awaited()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal,waiting", [("删除授权记录编号 817。", True), ("删除编号为817的授权记录。", False)])
+async def test_skill_distinguishes_record_word_order_before_retrieval(goal, waiting):
+    eng = engine_with(dict(kind="revoke_record", language="zh", record_id=817))
+    result = await eng._plan_task(TaskRequest(goal=goal), 7, "actor", "fixture", CONFIRM_SKILL)
+    if waiting:
+        assert result.question == "您是要撤销编号为 817 的授权吗？" and not result.plan
+        eng.command_retriever.retrieve.assert_not_awaited()
+    else:
+        assert result.type == "plan_ready" and result.plan[0].params["path"] == {"id": 817}
+        assert eng.command_retriever.retrieve.await_args.kwargs["source_names"] == [LIBRARY_NAME]
+
+
+@pytest.mark.asyncio
+async def test_declined_confirmation_overrides_mistaken_extraction():
+    from tests.test_task_lifecycle import setup, ACTOR
+
+    service, _ = setup()
+    fact = dict(kind="revoke_record", language="zh", record_id=817)
+    eng = engine_with(fact, fact, {"question": "您想处理哪一项授权？"})
+
+    async def planner(req):
+        return await eng._plan_task(req, 7, "actor", "fixture", CONFIRM_SKILL)
+
+    first = await service.plan(TaskRequest(goal="删除授权记录编号817"), ACTOR, planner)
+    result = await service.plan(TaskRequest(goal="不是", taskId=first.task_id, taskRevision=1), ACTOR, planner)
+    assert result.task_state == "waiting_user" and not result.plan
+    eng.command_retriever.retrieve.assert_not_awaited()

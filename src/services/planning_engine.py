@@ -1177,9 +1177,17 @@ class PlanningEngine:
         source = request.goal
         try:
             f = request._planning_facts
-            if not f:
+            if not f or f.get('kind') == 'clarify':
+                content = source
+                if f:
+                    turns = request.conversation_history or []
+                    facts.require(answer and len(turns) >= 2 and turns[-2].role == 'assistant'
+                                  and turns[-2].content == f['question'])
+                    content = json.dumps({'goal': source, 'question': f['question'], 'answer': answer},
+                                         ensure_ascii=False)
+                    request._planning_facts = None
                 messages = [{'role':'system', 'content':_guide(skill, '业务事实', '')},
-                            {'role':'user', 'content':source}]
+                            {'role':'user', 'content':content}]
                 for attempt in range(2):
                     raw = await self._generate_plan_response(messages=messages, temperature=0.0,
                         response_format={'type':'json_object'}, max_tokens=3200, retry_format=False)
@@ -1191,10 +1199,34 @@ class PlanningEngine:
                             error = IntentFormatError('facts')
                             error.stage = '提取业务事实'
                             raise error from None
+            if f['kind'] == 'revoke_record':
+                sections = _skill_sections(skill)[1]
+                record_id = facts.number(f['record_id'])
+                if not answer:
+                    rule = facts.document(sections['撤权编号确认'])
+                    phrase = re.sub(r'\s+', '', source).rstrip('。.!！?？')
+                    if any(phrase.endswith(suffix + str(record_id)) for suffix in rule['suffixes']):
+                        f = {'kind': 'clarify', 'question': rule['question'].replace('{id}', str(record_id))}
+                else:
+                    target = {'goal': source, 'record_id': record_id, 'question': turns[-2].content, 'answer': answer}
+                    binding = await self._intent_evidence_response([
+                        {'role': 'system', 'content': _guide(skill, '撤权对象核对', '')},
+                        {'role': 'user', 'content': json.dumps(target, ensure_ascii=False)}])
+                    if binding.get('confirmed') is not True or len(binding) != 1:
+                        facts.require(set(binding) == {'question'})
+                        f = {'kind': 'clarify', 'question': binding['question']}
+            if f['kind'] == 'clarify':
+                question = f.get('question')
+                facts.require(set(f) == {'kind', 'question'} and isinstance(question, str)
+                              and question.strip() and len(question) <= 500)
+                request._planning_facts = f
+                raise IntentClarification(question)
             if f['kind'] == 'other':
                 facts.require(set(f) == {'kind'})
                 return None
             facts.require(f['language'] in ('zh','en'))
+            if f['kind'] == 'revoke_record':
+                return facts.revoke_record(f, source, answer)
             if f['kind'] == 'list':
                 return facts.directories(f)
             if f['kind'] == 'onboard':
@@ -1281,7 +1313,7 @@ class PlanningEngine:
                              and not command_set_names and not request._prior_draft)
                 if use_facts and request._planning_facts and history and history[-1].role == 'user':
                     answer = history[-1].content.strip()
-                    if (request._planning_facts.get('kind') == 'onboard'
+                    if (request._planning_facts.get('kind') in ('onboard', 'clarify')
                             or answer.startswith('{') or '---|---|---|---|---|---' in answer):
                         structured = await self._business_facts(request, skill, tenant_id, answer)
                     else:
@@ -1303,8 +1335,10 @@ class PlanningEngine:
                     if objective is not original:
                         full_source = (original, window)
                 if use_facts and not structured and not history and not reply:
-                    structured = await self._business_facts(objective, skill, tenant_id, None)
-                    request._planning_facts = objective._planning_facts
+                    try:
+                        structured = await self._business_facts(objective, skill, tenant_id, None)
+                    finally:
+                        request._planning_facts = objective._planning_facts
                 if structured:
                     intents = structured
                 elif reply and objective.conversation_history and '业务清单' not in _skill_sections(skill)[1]:
@@ -1366,7 +1400,7 @@ class PlanningEngine:
                             tenant_id=tenant_id,
                             candidate_limit=request.context.candidate_limit if request.context else None,
                             source_types=source_types,
-                            source_names=preferred_server_names,
+                            source_names=[LIBRARY_NAME] if required and not preferred_server_names else preferred_server_names,
                             user_id=user_id,
                             auth_token=auth_token,
                             preferred_backend=request.context.retrieval_backend if request.context else None,
@@ -2802,6 +2836,9 @@ class PlanningEngine:
                     '所有名称和要求均为字符串。两种清单仅一种非空。')
         system = _guide(skill, '业务清单', contract)
         payload = {'原文': sources}
+        history = request.conversation_history or []
+        if len(history) >= 2 and history[-2].role == 'assistant' and history[-1].role == 'user':
+            payload['上一轮问题'] = history[-2].content
         if repair:
             system += '\n' + _guide(skill, '清单修正', '')
             payload['待核对意见'] = repair

@@ -45,7 +45,7 @@ def document(raw):
 
 def parse_facts(raw):
     data = document(raw)
-    require(data.get("kind") in ("other", "onboard", "roster", "list"))
+    require(data.get("kind") in ("other", "onboard", "roster", "list", "clarify", "revoke_record"))
     return data
 
 
@@ -149,7 +149,25 @@ def directories(f):
     ]
 
 
+def revoke_record(f, source, answer):
+    require(set(f) == {"kind", "language", "record_id"})
+    record_id = number(f["record_id"])
+    # A number in an assistant question is not user evidence. A correction supersedes the original.
+    ids = re.findall(r"[0-9]+", answer or "") or re.findall(r"[0-9]+", source)
+    require(set(ids) == {str(record_id)})
+    label = (f"撤销编号为 {record_id} 的授权" if f["language"] == "zh"
+             else f"Revoke permission grant {record_id}")
+    return [dict(id="revoke", description=label, depends_on=[],
+                 source_details={"fixed": {"record_id": record_id, "label": label}})]
+
+
 def fixed_plan(f):
+    if "record_id" in f:
+        return (
+            [dict(command="DELETE /v2/permissions/{id}", description=f["label"],
+                  params={"path": {"id": f["record_id"]}})],
+            [dict(requirement=f["label"], verification_kind="state", steps=[1])],
+        )
     if "directory" in f:
         label = DIRECTORIES[f["directory"]]
         return (
