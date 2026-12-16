@@ -25,10 +25,19 @@ def engine_with(*outputs):
         side_effect=[x if isinstance(x, str) else json.dumps(x) for x in outputs]
     )
     engine._get_existing_orgs = AsyncMock(side_effect=AssertionError("no business reads"))
+    async def directory(command, **kwargs):
+        rows = [ROOT] if command == "GET /v2/orgs" else []
+        return {"data": rows, "meta": {"total": len(rows)}}
+
+    client = SimpleNamespace(execute=AsyncMock(side_effect=directory))
+    engine.mcp_registry = SimpleNamespace(get_mcp=lambda name: SimpleNamespace(http_client=client))
     return engine
 
 
-SKILL = {"text": "## 规划阶段指导\n### 业务事实\nextract\n### 关系回查\ncheck"}
+ROOT = dict(id=504, tenantId=1, name="Acme", type="company", parentId=None, active=True)
+
+
+SKILL = {"text": "## 规划阶段指导\n### 业务事实\nextract\n### 关系回查\ncheck\n### 多轮资料\nunderstand reply\n### 指代核对\ncheck reference"}
 
 
 async def plan(engine, req):
@@ -55,7 +64,7 @@ async def test_first_turn_returns_individual_form_and_no_technical_plan():
     req = TaskRequest(goal=SOURCE)
     res = await plan(eng, req)
     assert res.type == "clarification_needed" and not res.plan
-    assert all(x in res.question for x in ("May", "Jo", "Editor", "Lead", "Design", "Username", "Email"))
+    assert all(x in res.question for x in ("May", "Jo", "may", "jo", "Email"))
     assert eng._generate_plan_response.await_count == 1
     eng._get_existing_orgs.assert_not_awaited()
 
@@ -96,13 +105,14 @@ async def test_setup_binds_created_identity_and_returns_three_reads():
 
 
 @pytest.mark.asyncio
-async def test_revision_bound_table_reuses_facts_after_restart():
+async def test_revision_bound_reply_reuses_facts_after_restart():
     from tests.test_task_lifecycle import setup, ACTOR
     from src.services.task_lifecycle import TaskLifecycle
     from fastapi import HTTPException
 
     service, collection = setup()
-    eng = engine_with(publisher())
+    eng = engine_with(publisher(), delta(["May", "email", "set", "may@example.invalid", "may@example.invalid"],
+                          ["Jo", "email", "set", "jo@example.invalid", "jo@example.invalid"]))
 
     async def planner(req):
         return await plan(eng, req)
@@ -112,7 +122,7 @@ async def test_revision_bound_table_reuses_facts_after_restart():
     assert "planning_facts" not in initial.model_dump_json()
     service = TaskLifecycle({"assistant_tasks": collection})
     answer = json.dumps(
-        dict(company_id=504, members=[[n, n.lower(), n.lower() + "@example.invalid"] for n in ["Jo", "May"]])
+        dict(members=[[n, n.lower(), n.lower() + "@example.invalid"] for n in ["Jo", "May"]])
     )
     req = TaskRequest(
         goal=answer, taskId=initial.task_id, taskRevision=initial.task_revision, requestId="b" * 32
@@ -120,9 +130,11 @@ async def test_revision_bound_table_reuses_facts_after_restart():
     res = await service.plan(req, ACTOR, planner)
     assert res.task_state == "awaiting_confirmation" and res.task_revision == 2
     assert res.task_id == initial.task_id and res.goal_review.covered
+    assert res.plan[0].params["path"]["id"] == 504
+    assert next(s for s in res.plan if s.command.endswith(".create_org")).params["parent_id"] == 504
     assert sum(s.command == SUPERVISOR_WRITE for s in res.plan) == 1
     assert [s.params["full_name"] for s in res.plan if s.command == MEMBER] == ["May", "Jo"]
-    assert eng._generate_plan_response.await_count == 1
+    assert eng._generate_plan_response.await_count == 2
     assert collection.rows[initial.task_id]["planning_facts"] is None
     with pytest.raises(HTTPException):
         await service.plan(req.model_copy(update={"request_id": "c" * 32}), ACTOR, planner)
@@ -177,17 +189,23 @@ async def test_parse_one_whole_document_or_bounded_retry():
 
 
 @pytest.mark.asyncio
-async def test_returned_table_can_be_pasted_but_not_reassigned():
+async def test_returned_lines_can_be_pasted_but_not_reassigned():
     from src.models.models import ConversationMessage
 
-    eng = engine_with(publisher())
+    eng = engine_with(publisher(), *[dict(updates=[], question="Which company or person?")] * 3,
+                      delta(["May", "email", "set", "may@example.invalid", "may@example.invalid"],
+                          ["Jo", "email", "set", "jo@example.invalid", "jo@example.invalid"]))
     req = TaskRequest(goal=SOURCE)
     res = await plan(eng, req)
-    text = res.question.replace("____", "510", 1)
-    for value in ("may", "may@example.invalid", "jo", "jo@example.invalid"):
+    assert "company ID" not in res.question and res.question.count("____") == 2
+    text = res.question
+    for value in ("may@example.invalid", "jo@example.invalid"):
         text = text.replace("____", value, 1)
     for answer, expected in [
-        (text.replace("Jo | Design", "Jo | Sales"), "clarification_needed"),
+        (text.replace("Acme", "Other"), "clarification_needed"),
+        (json.dumps(dict(company_id=999, members=[["May", "may", "may@example.invalid"],
+                                                  ["Jo", "jo", "jo@example.invalid"]])), "clarification_needed"),
+        (text.replace("Jo ", "Jay "), "clarification_needed"),
         (text, "plan_ready"),
     ]:
         req.conversation_history = [
@@ -196,7 +214,7 @@ async def test_returned_table_can_be_pasted_but_not_reassigned():
         ]
         result = await plan(eng, req)
         assert result.type == expected
-    assert eng._generate_plan_response.await_count == 1
+    assert eng._generate_plan_response.await_count == 5
 
 
 @pytest.mark.asyncio
@@ -303,10 +321,19 @@ async def test_onboard_asks_only_for_missing_fields_and_preserves_goal(login, em
         activate=True,
         user=True,
     )
-    eng = engine_with(f)
+    changes = [["小明", "email", "set", "alex@example.invalid", "alex@example.invalid"]]
+    if not login:
+        changes.append(["小明", "username", "set", "alex", "alex"])
+    eng = engine_with(f, dict(updates=[], question="是否要修改角色？"), delta(*changes))
     req = TaskRequest(goal=source)
     first = await eng._plan_task(req, 7, "actor", "fixture", SKILL)
+    if email:
+        assert first.type == "plan_ready"
+        assert next(s.params for s in first.plan if s.command == MEMBER)["username"] == "xiaoming"
+        return
     assert first.type == "clarification_needed" and not first.plan and "小明" in first.question
+    if not login:
+        assert "用户名：xiaoming" in first.question
     assert ("用户名" in first.question) == (not login)
     assert ("邮箱" in first.question) == (not email)
     supplied = {k: v for k, v in dict(username="alex", email="alex@example.invalid").items() if not f[k]}
@@ -323,12 +350,12 @@ async def test_onboard_asks_only_for_missing_fields_and_preserves_goal(login, em
             assert next(s.params for s in result.plan if s.command == MEMBER) == dict(
                 full_name="小明", username="alex", email="alex@example.invalid"
             )
-    assert eng._generate_plan_response.await_count == 1
+    assert eng._generate_plan_response.await_count == 3
     eng._get_existing_orgs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_onboard_partial_replies_cannot_reuse_email_prefix_or_replace_known_values():
+async def test_onboard_email_reply_uses_generated_username_not_email_prefix():
     from tests.test_task_lifecycle import setup, ACTOR
 
     service, _ = setup()
@@ -344,8 +371,8 @@ async def test_onboard_partial_replies_cannot_reuse_email_prefix_or_replace_know
         activate=True,
         user=True,
     )
-    eng = engine_with(f, {"email": "alex@example.invalid", "username": "alex"}, {"username": "staff_b"})
-    skill = {"text": SKILL["text"] + "\n### 单人补录\nextract missing fields"}
+    eng = engine_with(f, delta(["小明", "email", "set", "alex@example.invalid", "alex@example.invalid"]))
+    skill = SKILL
 
     async def planner(req):
         return await eng._plan_task(req, 7, "actor", "fixture", skill)
@@ -353,17 +380,14 @@ async def test_onboard_partial_replies_cannot_reuse_email_prefix_or_replace_know
     result = await service.plan(TaskRequest(goal=goal), ACTOR, planner)
     assert result.task_state == "waiting_user"
     tid = result.task_id
-    for reply in ("邮箱是alex@example.invalid", '{"email":"replacement@example.invalid"}', "用户名是staff_b"):
-        result = await service.plan(
-            TaskRequest(goal=reply, taskId=tid, taskRevision=result.task_revision), ACTOR, planner
-        )
-        if reply != "用户名是staff_b":
-            assert not result.plan and "用户名" in result.question and "邮箱" not in result.question
+    result = await service.plan(
+        TaskRequest(goal="邮箱是alex@example.invalid", taskId=tid, taskRevision=result.task_revision), ACTOR, planner
+    )
     assert result.task_state == "awaiting_confirmation"
     assert next(s.params for s in result.plan if s.command == MEMBER) == dict(
-        username="staff_b", email="alex@example.invalid", full_name="小明"
+        username="xiaoming", email="alex@example.invalid", full_name="小明"
     )
-    assert eng._generate_plan_response.await_count == 3
+    assert eng._generate_plan_response.await_count == 2
 
 
 CONFIRM_SKILL = {"text": SKILL["text"] + """
@@ -456,3 +480,276 @@ async def test_declined_confirmation_overrides_mistaken_extraction():
     result = await service.plan(TaskRequest(goal="不是", taskId=first.task_id, taskRevision=1), ACTOR, planner)
     assert result.task_state == "waiting_user" and not result.plan
     eng.command_retriever.retrieve.assert_not_awaited()
+
+
+def complete_roster():
+    roster = publisher()
+    for person in roster["people"]:
+        person[1:3] = [person[0].lower(), person[0].lower() + "@example.invalid"]
+    return engine_with(roster), TaskRequest(goal=SOURCE + " may may@example.invalid jo jo@example.invalid")
+
+
+@pytest.mark.asyncio
+async def test_company_root_reads_all_pages_in_authenticated_scope():
+    eng, req = complete_roster()
+    execute = eng.mcp_registry.get_mcp("membership").http_client.execute
+    execute.side_effect = [
+        {"data": [dict(ROOT, id=9, parentId=504)], "meta": {"total": 2}},
+        {"data": [ROOT], "meta": {"total": 2}},
+    ]
+    result = await plan(eng, req)
+    assert result.type == "plan_ready" and result.plan[0].params["path"]["id"] == 504
+    assert execute.await_count == 2
+    for page, call in enumerate(execute.await_args_list, 1):
+        assert call.kwargs["tenant_id"] == 1 and call.kwargs["auth_token"] == "fixture"
+        assert call.kwargs["command"] == "GET /v2/orgs" and call.kwargs["params"]["query"]["page"] == page
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [
+    [], [dict(ROOT, active=False)], [dict(ROOT, name="Acme West")], [dict(ROOT, parentId=2)],
+    [dict(ROOT, type="dept")], [ROOT, dict(ROOT, id=505)], [dict(ROOT, tenantId=2)],
+    [dict(ROOT, isTemporary=True)], [ROOT, dict(ROOT, tenantId=2, id=506)],
+])
+async def test_company_root_unverified_never_prompts_for_identifiers(rows):
+    eng, req = complete_roster()
+    eng.mcp_registry.get_mcp("membership").http_client.execute.side_effect = None
+    eng.mcp_registry.get_mcp("membership").http_client.execute.return_value = {
+        "data": rows, "meta": {"total": len(rows)}
+    }
+    result = await plan(eng, req)
+    assert result.type == "clarification_needed" and not result.plan
+    assert "Acme" in result.question and "____" not in result.question and "ID" not in result.question
+
+
+@pytest.mark.asyncio
+async def test_incomplete_directory_stops_before_proposal():
+    eng, req = complete_roster()
+    eng.mcp_registry.get_mcp("membership").http_client.execute.side_effect = None
+    eng.mcp_registry.get_mcp("membership").http_client.execute.return_value = {
+        "data": [ROOT], "meta": {"total": 2}
+    }
+    result = await plan(eng, req)
+    assert not result.plan and "retry" in result.question
+
+
+@pytest.mark.asyncio
+async def test_chinese_roster_only_requests_profile_fields():
+    eng = engine_with(dict(publisher(), language="zh"))
+    result = await plan(eng, TaskRequest(goal=SOURCE))
+    assert "Acme" in result.question and "编号" not in result.question
+    assert result.question.count("____") == 2
+    assert "|" not in result.question and "邮箱：____" in result.question
+
+
+@pytest.mark.asyncio
+async def test_plain_reply_accounts_for_pinyin_collisions_and_manual_override():
+    from src.models.models import ConversationMessage
+
+    f = json.loads(json.dumps(publisher()).replace("May", "林峰").replace("Jo", "林枫"))
+    eng = engine_with(dict(f, language="zh"),
+        delta(["林峰", "email", "set", "a@example.invalid", "a@example.invalid"],
+              ["林枫", "email", "set", "b@example.invalid", "b@example.invalid"],
+              ["林枫", "username", "set", "maple", "maple"]))
+    client = eng.mcp_registry.get_mcp("membership").http_client
+
+    async def directory(command, **kwargs):
+        assert kwargs["tenant_id"] == 1 and kwargs["auth_token"] == "fixture"
+        rows = [ROOT] if command == "GET /v2/orgs" else [
+            dict(id=1, username="linfeng"), dict(id=2, username="linfeng1")
+        ]
+        return dict(data=rows, meta=dict(total=len(rows)))
+
+    client.execute.side_effect = directory
+    req = TaskRequest(goal=SOURCE.replace("May", "林峰").replace("Jo", "林枫"))
+    first = await plan(eng, req)
+    assert "林峰 邮箱：____ 用户名：linfeng2" in first.question
+    assert "林枫 邮箱：____ 用户名：linfeng3" in first.question
+    text = first.question.replace("____", "a@example.invalid", 1).replace("____", "b@example.invalid")
+    req.conversation_history = [
+        ConversationMessage(role="assistant", content=first.question),
+        ConversationMessage(role="user", content=text.replace("linfeng3", "maple")),
+    ]
+    result = await plan(eng, req)
+    assert [s.params["username"] for s in result.plan if s.command == MEMBER] == ["linfeng2", "maple"]
+
+
+@pytest.mark.asyncio
+async def test_english_default_and_only_missing_contact_requested():
+    from src.models.models import ConversationMessage
+
+    f = json.loads(json.dumps(publisher()).replace("May", "Mary Ann Smith"))
+    f["people"][1][2] = "jo@example.invalid"
+    req = TaskRequest(goal=SOURCE.replace("May", "Mary Ann Smith") + " jo@example.invalid")
+    eng = engine_with(f, delta(["Mary Ann Smith", "email", "set", "mary@example.invalid", "mary@example.invalid"]))
+    first = await plan(eng, req)
+    assert "mary.ann.smith" in first.question and "Jo " not in first.question
+    req.conversation_history = [
+        ConversationMessage(role="assistant", content=first.question),
+        ConversationMessage(role="user", content="Mary Ann Smith mary@example.invalid"),
+    ]
+    result = await plan(eng, req)
+    assert [s.params["username"] for s in result.plan if s.command == MEMBER] == ["mary.ann.smith", "jo"]
+
+
+@pytest.mark.asyncio
+async def test_taken_edit_asks_only_for_replacement_and_retains_email_after_restart():
+    from tests.test_task_lifecycle import setup, ACTOR
+    from src.services.task_lifecycle import TaskLifecycle
+
+    eng = engine_with(publisher(),
+        delta(["May", "email", "set", "m@example.invalid", "m@example.invalid"],
+              ["May", "username", "set", "used", "used"],
+              ["Jo", "email", "set", "j@example.invalid", "j@example.invalid"]),
+        delta(["May", "username", "set", "new.may", "new.may"]), dict(names=["May"], question=""))
+    client = eng.mcp_registry.get_mcp("membership").http_client
+
+    async def lookup(command, params, tenant_id, auth_token):
+        assert tenant_id == 1 and auth_token == "fixture"
+        if command == "GET /v2/orgs":
+            return dict(data=[ROOT], meta=dict(total=1))
+        rows = [dict(id=90, username="used", tenantId=1)] if params["query"]["keyword"] == "used" else []
+        return dict(data=rows, meta=dict(total=len(rows)))
+
+    client.execute.side_effect = lookup
+    service, collection = setup()
+
+    async def planner(request):
+        return await plan(eng, request)
+
+    first = await service.plan(TaskRequest(goal=SOURCE), ACTOR, planner)
+    reply = first.question.replace("____", "m@example.invalid", 1).replace("____", "j@example.invalid")
+    second = await service.plan(TaskRequest(goal=reply.replace("Username: may", "Username: used"),
+                                           taskId=first.task_id, taskRevision=1), ACTOR, planner)
+    assert second.task_state == "waiting_user" and not second.plan
+    assert "used1" in second.question and "taken" in second.question and "Jo" not in second.question
+    service = TaskLifecycle({"assistant_tasks": collection})
+    final = await service.plan(TaskRequest(goal="new.may", taskId=first.task_id, taskRevision=2), ACTOR, planner)
+    assert final.task_state == "awaiting_confirmation"
+    assert [(s.params["username"], s.params["email"]) for s in final.plan if s.command == MEMBER] == [
+        ("new.may", "m@example.invalid"), ("jo", "j@example.invalid")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_suggestions_are_scoped_to_the_current_tenant():
+    eng = engine_with()
+
+    async def directory(command, params, tenant_id, auth_token):
+        assert command == "GET /v2/members" and params["query"]["keyword"] == "linfeng"
+        rows = [dict(id=90, username="LinFeng", tenantId=1)] if tenant_id == 1 else []
+        return dict(data=rows, meta=dict(total=len(rows)))
+
+    client = eng.mcp_registry.get_mcp("membership").http_client
+    client.execute.side_effect = directory
+    for tenant, expected in [(1, "linfeng1"), (2, "linfeng")]:
+        names = await eng._username_defaults([["林峰", "", ""]], tenant, "fixture", "zh")
+        assert names == {"林峰": expected}
+
+
+@pytest.mark.asyncio
+async def test_incomplete_member_search_does_not_suggest_availability():
+    eng = engine_with(publisher())
+    client = eng.mcp_registry.get_mcp("membership").http_client
+    client.execute.side_effect = None
+    client.execute.return_value = {"data": [], "meta": {"total": 1}}
+    result = await plan(eng, TaskRequest(goal=SOURCE))
+    assert not result.plan and "retry" in result.question and "____" not in result.question
+
+
+@pytest.mark.asyncio
+async def test_conversational_updates_survive_restart_and_verify_spoken_address():
+    from tests.test_task_lifecycle import setup, ACTOR
+    from src.services.task_lifecycle import TaskLifecycle
+
+    service, collection = setup()
+    eng = engine_with(publisher(),
+        delta(["May", "email", "set", "a@example.invalid", "a@example.invalid"]),
+        delta(["May", "email", "set", "b@example.invalid", "b@example.invalid"],
+              ["Jo", "email", "propose", "j@example.invalid", "j at example dot invalid"]),
+        dict(names=["May"], question=""),
+        delta(["Jo", "email", "confirm", "j@example.invalid", "right"]))
+
+    async def planner(req):
+        return await plan(eng, req)
+
+    res = await service.plan(TaskRequest(goal=SOURCE), ACTOR, planner)
+    for i, text in enumerate(("May uses a@example.invalid", "Actually b@example.invalid for her, Jo uses j at example dot invalid", "right"), 1):
+        service = TaskLifecycle({"assistant_tasks": collection})
+        res = await service.plan(TaskRequest(goal=text, taskId=res.task_id, taskRevision=i), ACTOR, planner)
+        if i < 3:
+            assert not res.plan and "Jo" in res.question and "May" not in res.question
+        if i == 2:
+            assert "j@example.invalid" in res.question
+    assert [s.params["email"] for s in res.plan if s.command == MEMBER] == ["b@example.invalid", "j@example.invalid"]
+
+
+def delta(*rows):
+    return {"updates": list(rows), "question": ""}
+
+@pytest.mark.parametrize("row", [
+    ["Other", "email", "set", "a@example.invalid", "a@example.invalid"],
+    ["May", "role", "set", "admin", "admin"],
+    ["May", "email", "confirm", "a@example.invalid", "yes"],
+    ["May", "email", "set", "invented@example.invalid", "yes"],
+    ["May", "email", "set", "a@example.invalid", "fabricated"],
+    ["May", "username", "set", "a", "a@example.invalid"],
+    ["May", "email", "set", "a@example..invalid", "a@example..invalid"],
+])
+def test_unverified_updates_cannot_change_contacts(row):
+    from src.services.membership_facts import apply_updates
+
+    state = {"May": ["", ""]}
+    with pytest.raises(ValueError):
+        apply_updates(delta(row), "yes a@example.invalid a@example..invalid", state, [])
+    assert state == {"May": ["", ""]}
+
+
+def test_retract_and_reject_keep_unrelated_contacts():
+    from src.services.membership_facts import apply_updates
+
+    contacts = {"May": ["may", "m@example.invalid"], "Jo": ["jo", "j@example.invalid"]}
+    result = delta(["May", "email", "clear", "", "withdraw"], ["Jo", "username", "reject", "jj", "no"])
+    new, pending, _ = apply_updates(result, "withdraw, no", contacts, [["Jo", "username", "jj"]])
+    assert new == {"May": ["may", ""], "Jo": ["", "j@example.invalid"]} and not pending
+
+@pytest.mark.asyncio
+async def test_indirect_reference_keeps_certain_fields_and_accepts_followup_without_repeating_email():
+    from tests.test_task_lifecycle import setup, ACTOR
+
+    service, _ = setup()
+    engine = engine_with(publisher(),
+        delta(["May", "email", "set", "may@example.invalid", "may@example.invalid"],
+              ["Jo", "email", "set", "other@example.invalid", "other@example.invalid"]),
+        dict(names=["May", "Jo"], question="Who uses that address?"),
+        delta(["Jo", "email", "set", "other@example.invalid", "Jo"]))
+
+    async def planner(req):
+        return await plan(engine, req)
+
+    first = await service.plan(TaskRequest(goal=SOURCE), ACTOR, planner)
+    second = await service.plan(TaskRequest(goal="May uses may@example.invalid. Someone in Design also uses other@example.invalid.",
+        taskId=first.task_id, taskRevision=1), ACTOR, planner)
+    assert second.task_state == "waiting_user" and second.question == "Who uses that address?"
+    final = await service.plan(TaskRequest(goal="That would be Jo.", taskId=first.task_id, taskRevision=2), ACTOR, planner)
+    assert [s.params["email"] for s in final.plan if s.command == MEMBER] == ["may@example.invalid", "other@example.invalid"]
+
+
+@pytest.mark.asyncio
+async def test_invalid_extraction_does_not_erase_an_earlier_answer():
+    from tests.test_task_lifecycle import setup, ACTOR
+
+    service, _ = setup()
+    engine = engine_with(publisher(),
+        delta(["May", "email", "set", "may@example.invalid", "may@example.invalid"]),
+        {}, {},
+        delta(["Jo", "email", "set", "j@example.invalid", "j@example.invalid"]))
+
+    async def planner(req):
+        return await plan(engine, req)
+
+    res = await service.plan(TaskRequest(goal=SOURCE), ACTOR, planner)
+    for text in ("May uses may@example.invalid", "Wait", "Jo is j@example.invalid"):
+        assert res.task_state == "waiting_user" and not res.plan
+        res = await service.plan(TaskRequest(goal=text, taskId=res.task_id, taskRevision=res.task_revision), ACTOR, planner)
+    assert [s.params["email"] for s in res.plan if s.command == MEMBER] == ["may@example.invalid", "j@example.invalid"]

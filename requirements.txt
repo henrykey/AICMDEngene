@@ -15,3 +15,4 @@ pytest-cov>=4.1.0
 httpx>=0.25.0
 aiohttp
 markdown-it-py>=3.0,<5
+pypinyin==0.55.0

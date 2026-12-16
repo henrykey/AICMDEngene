@@ -2,6 +2,9 @@
 
 import json
 import re
+import unicodedata
+
+from pypinyin import lazy_pinyin
 
 from src.services.membership_batch_planning import (
     AFFILIATE,
@@ -14,8 +17,6 @@ from src.services.membership_batch_planning import (
     ROSTER_TYPES,
     MissingBatchInput,
     canonical_rows,
-    fill_roster_reply,
-    missing_roster_inputs,
     valid_batch_shape,
 )
 from src.services.membership_contracts import member_create_payload
@@ -62,14 +63,6 @@ def missing_identity(f):
     return [field for field in ("username", "email") if not f.get(field)]
 
 
-def identity_question(f):
-    missing = missing_identity(f)
-    if f["language"] == "en":
-        return f"Please provide {f['name']}'s " + " and ".join(missing) + "."
-    labels = {"username": "用户名", "email": "邮箱"}
-    return f"请补充{f['name']}的" + "和".join(labels[k] for k in missing) + "。"
-
-
 def check_identity(fields, text, *, name=None):
     """Only accept identifiers evidenced by this turn, independently of the other fields."""
     login, email = fields.get("username"), fields.get("email")
@@ -84,12 +77,6 @@ def check_identity(fields, text, *, name=None):
         if login not in remaining:
             return {**fields, "username": ""}
     return fields
-
-
-def fill_identity(f, values, answer):
-    require(isinstance(values, dict) and values and values.keys() <= set(missing_identity(f)))
-    require(all(isinstance(value, str) and value.strip() for value in values.values()))
-    return {**f, **check_identity(values, answer)}
 
 
 def setup(f, source, tenant):
@@ -271,7 +258,12 @@ def roster(f, source):
         for value in (username, email):
             if value:
                 evidence(value, source)
-        groups["成员建档"].append([who, username, email])
+        if username:
+            require(username != "____" and re.fullmatch(r"\S+", username))
+        if email:
+            require(re.fullmatch(r"[^\s@]+@[^\s@]+", email))
+        # Bind validated identity values once, after applying the user's corrections.
+        groups["成员建档"].append([who, "", ""])
         groups["主要归属"].append([who, primary])
         groups["附加归属"].extend([[who, org] for org in extra])
         assignments.update((who, title) for title in titles)
@@ -318,68 +310,98 @@ def repair_heads(f, conflicts, result):
     require(not disputed(f))
 
 
-def form(f):
+def username_base(name):
+    if re.search(r"[\u3400-\u9fff]", name):
+        name = "".join(lazy_pinyin(name))
+    folded = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    base = ".".join(re.findall("[a-z0-9]+", folded))
+    require(base)
+    return base
+
+
+def available_username(base, used):
+    candidate = base
+    suffix = 0
+    while candidate.casefold() in used:
+        suffix += 1
+        candidate = f"{base}{suffix}"
+    return candidate
+
+
+def default_usernames(people, taken):
+    used = {value.casefold() for value in taken}
+    used.update(login.casefold() for _, login, *_ in people if login)
+    result = {}
+    for name, login, *_ in people:
+        if not login:
+            login = available_username(username_base(name), used)
+            used.add(login)
+        result[name] = login
+    return result
+
+
+def form(f, defaults):
     english = f["language"] == "en"
-    header = (
-        "Name | Primary | Additional | Positions | Username | Work Email"
-        if english
-        else "姓名 | 主归属 | 附加归属 | 全部任职 | 用户名 | 工作邮箱"
-    )
-    lines = [
-        (
-            "Please complete the missing fields and confirm the existing company ID for "
-            if english
-            else "请补齐空栏并确认已有公司编号，"
-        )
-        + f["company"]
-        + " ____",
-        "",
-        header,
-        "---|---|---|---|---|---",
-    ]
-    for name, login, email, primary, extra, titles in f["people"]:
-        lines.append(
-            " | ".join(
-                v.replace("|", r"\|")
-                for v in (
-                    name,
-                    primary,
-                    ", ".join(extra) or "—",
-                    ", ".join(titles),
-                    login or "____",
-                    email or "____",
-                )
-            )
-        )
+    company = f.get("company")
+    title = "Please fill in the missing email addresses" if english else "请补齐以下人员的邮箱"
+    if company:
+        title += f" for {company}" if english else f"（{company}）"
+    title += "." if english else "。"
+    if any(not row[1] and not row[2] for row in f["people"]):
+        title += " You may edit the suggested usernames." if english else "默认用户名可以修改。"
+    lines = [title]
+    for name, login, email, *_ in f["people"]:
+        if email:
+            continue
+        line = f"{name} Email: ____" if english else f"{name} 邮箱：____"
+        if not login:
+            line += (" Username: " if english else " 用户名：") + defaults[name]
+        lines.append(line)
     return "\n".join(lines)
 
 
-def table_reply(f, text):
-    """Accept the filled form verbatim, never treat edits to known facts as blanks."""
-    expected = form(f).splitlines()
-    lines = text.strip().splitlines()
-    prefix = expected[0].removesuffix("____")
-    require(len(lines) == len(expected) and lines[0].startswith(prefix) and lines[1:4] == expected[1:4])
-    members = []
-    for original, line, person in zip(expected[4:], lines[4:], f["people"]):
-        fixed, login, email = line.rsplit(" | ", 2)
-        require(fixed == original.rsplit(" | ", 2)[0])
-        members.append([person[0], login, email])
-    return {"company_id": lines[0][len(prefix) :].strip(), "members": members}
+def apply_updates(result, answer, contacts, pending, previous=""):
+    require(set(result) == {"updates", "question"} and isinstance(result["updates"], list))
+    question = result["question"]
+    require(isinstance(question, str) and len(question) <= 500)
+    values = {name: list(pair) for name, pair in contacts.items()}
+    candidates = {(name, field): value for name, field, value in pending}
+    seen = set()
+    for row in result["updates"]:
+        require(isinstance(row, list) and len(row) == 5 and all(isinstance(x, str) for x in row))
+        name, field, action, value, quote = row
+        key = name, field
+        require(name in values and field in ("username", "email") and key not in seen)
+        seen.add(key)
+        require(quote.strip() and quote in answer and action in ("set", "clear", "confirm", "propose", "reject"))
+        candidate = candidates.pop(key, None)
+        if action in ("confirm", "reject"):
+            require(candidate == value)
+            if action == "reject":
+                values[name][int(field == "email")] = ""
+                continue
+        if action == "clear":
+            require(value == "")
+        else:
+            pattern = r"[\w.+%-]+@[\w.-]+" if field == "email" else r"[\w.-]+"
+            require(value != "____" and re.fullmatch(pattern, value))
+            if field == "email":
+                require(".." not in value and all(part.strip(".") == part for part in value.split("@")))
+            if action == "set":
+                require(value in quote or (field == "email" and value in previous and
+                                           not any(value == email for _, email in contacts.values())))
+                if field == "username":
+                    require(value in re.sub(r"[\w.+%-]+@[\w.-]+", " ", answer))
+            if action == "propose":
+                candidates[key] = value
+                continue
+        values[name][int(field == "email")] = value
+    emails = [email.casefold() for _, email in values.values() if email]
+    require(len(emails) == len(set(emails)))
+    return values, [[*key, value] for key, value in candidates.items()], question.strip()
 
 
-def supplement(intents, f, text):
-    data = document(text) if text.lstrip().startswith("{") else table_reply(f, text)
-    require(set(data) == {"company_id", "members"})
-    members = {}
-    require(isinstance(data["members"], list))
-    for row in data["members"]:
-        require(isinstance(row, list) and len(row) == 3 and all(isinstance(v, str) for v in row))
-        name, login, email = row
-        require(login != "____" and login.strip() == login and re.fullmatch(r"[^\s@]+@[^\s@]+", email))
-        require(name not in members and login and email)
-        member_create_payload(login, email, full_name=name)
-        members[name] = [login, email]
-    require(set(members) == {row[0] for row in f["people"]})
-    question = missing_roster_inputs([(i, []) for i in intents])
-    fill_roster_reply(intents, question, ({f["company"]: str(number(data["company_id"]))}, members))
+def username_question(name, login, suggestion, language):
+    if language == "en":
+        return f"{name}: {login} is already taken. Reply with {suggestion} or another username."
+    return f"{name}的用户名“{login}”已被占用。可以回复 {suggestion}，也可以另选用户名。"
