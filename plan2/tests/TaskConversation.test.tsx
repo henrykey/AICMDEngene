@@ -107,3 +107,24 @@ test('planning failure restores an editable draft for safe retry', async () => {
     expect(post.mock.calls[1][1].requestId).toBe(firstId);
     expect(screen.getAllByText('建立模拟成员，邮箱待补充')).toHaveLength(1);
 });
+
+test('copy preserves the original template and multiline reply continues the same task', async () => {
+    const question = '请补齐邮箱。\n林峰 邮箱：____ 用户名：linfeng\n何青 邮箱：____ 用户名：heqing';
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    post.mockResolvedValueOnce({ data: { ...waiting, question } })
+        .mockResolvedValueOnce({ data: { ...waiting, taskRevision: 2, question: '收到' } });
+    render(<TaskProvider><ChatPanel /></TaskProvider>);
+    send('建立编制');
+    fireEvent.click(await screen.findByRole('button', { name: '复制文本' }));
+    expect(writeText).toHaveBeenCalledWith(question);
+    await screen.findByText('已复制');
+    const reply = question.replace('____', 'b@example.invalid').replace('____', 'a@example.invalid');
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: reply } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(post).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText('Plan'));
+    await screen.findByText('收到');
+    expect(post.mock.calls[1][1]).toMatchObject({ goal: reply, taskId: waiting.taskId, taskRevision: 1 });
+});

@@ -18,6 +18,36 @@ function normalizeToolTextAsMarkdown(content: string): string {
         .replace(/^(ID|Email|Status):\s*(.+)$/gm, '- **$1**: $2');
 }
 
+function TemplateCopy({ text }: { text: string }) {
+    const [state, setState] = useState<'ready' | 'copied' | 'manual'>('ready');
+    const english = /^Please /i.test(text);
+    const copy = async () => {
+        try {
+            await navigator.clipboard.writeText(text);
+            setState('copied');
+        } catch {
+            setState('manual');
+        }
+    };
+    return (
+        <div className="mt-3 space-y-2">
+            <p className="text-sm">{english
+                ? 'Copy the text, fill in the blanks, then paste it below and click Plan.'
+                : '复制后填好空白，粘贴到下方，点击 Plan 继续。'}</p>
+            <button type="button" onClick={copy} className="rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-blue-700">
+                {state === 'copied' ? (english ? 'Copied' : '已复制') : (english ? 'Copy text' : '复制文本')}
+            </button>
+            {state === 'manual' && (
+                <label className="block">
+                    {english ? 'Select and copy the template manually' : '请选中下方文本手动复制'}
+                    <textarea readOnly rows={5} value={text} onFocus={e => e.target.select()}
+                        className="block w-full rounded border p-2 font-mono text-sm" />
+                </label>
+            )}
+        </div>
+    );
+}
+
 const ChatPanel: React.FC = () => {
     const {
         conversationHistory,
@@ -33,6 +63,7 @@ const ChatPanel: React.FC = () => {
         setRetrievalBackend,
         taskViewVersion, isCurrentTaskView, isRestoringTask, taskReadError, startNewTask
     } = useTask();
+    const template = lastQuestion?.includes('____') && lastQuestion.includes('\n') ? lastQuestion : null;
     const taskBusy = isRestoringTask || !!taskReadError || currentPlanResponse?.autoContinue || ['created', 'running', 'cancelling', 'recovering', 'planning', 'verifying'].includes(currentPlanResponse?.taskState || '');
     const [goal, setGoal] = useState('');
     const [isLoading, setIsLoading] = useState(false);
@@ -166,7 +197,9 @@ const ChatPanel: React.FC = () => {
                             <LoadingDots />
                         ) : (
                             <div className="markdown-content">
-                                <ReactMarkdown
+                                {msg.content === template || (msg.role === 'user' && msg.content.includes('\\n')) ? (
+                                    <div className="whitespace-pre-wrap">{msg.content}</div>
+                                ) : <ReactMarkdown
                                     components={{
                                         code({ inline, className, children, ...props }: any) {
                                             const match = /language-(\w+)/.exec(className || '');
@@ -183,7 +216,9 @@ const ChatPanel: React.FC = () => {
                                     }}
                                 >
                                     {msg.role === 'assistant' ? normalizeToolTextAsMarkdown(msg.content) : msg.content}
-                                </ReactMarkdown>
+                                </ReactMarkdown>}
+                                {template && msg.role === 'assistant' && idx === conversationHistory.length - 1 &&
+                                    <TemplateCopy key={template} text={template} />}
                             </div>
                         )}
                     </div>
@@ -224,20 +259,20 @@ const ChatPanel: React.FC = () => {
             </div>
 
             <div className="flex gap-2">
-                <input
-                    type="text"
+                <textarea
+                    rows={template || goal.includes('\n') ? 5 : 1}
                     value={goal}
                     onChange={(e) => setGoal(e.target.value)}
                     onCompositionStart={() => setIsComposing(true)}
                     onCompositionEnd={() => setIsComposing(false)}
                     onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !isComposing && !isLoading && !taskBusy) {
+                        if (e.key === 'Enter' && !e.shiftKey && !template && !goal.includes('\n') && !isComposing && !isLoading && !taskBusy) {
                             e.preventDefault();
                             handlePlanTask();
                         }
                     }}
                     placeholder={lastQuestion ? "Answer the AI's question..." : "Describe your task..."}
-                    className="flex-1 p-3 text-sm border border-slate-200 rounded-lg bg-white focus:bg-white focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                    className="min-w-0 flex-1 resize-y p-3 text-sm border border-slate-200 rounded-lg bg-white focus:bg-white focus:border-blue-500 focus:outline-none disabled:opacity-50"
                     disabled={isLoading}
                 />
                 <button
