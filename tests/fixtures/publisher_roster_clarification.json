@@ -1,0 +1,22 @@
+[
+  {
+    "goal": "请帮青岚出版社把新一年的机构和人员编制建好。公司下设编辑部、发行部和版权部。编辑部下设童书团队，发行部下设渠道团队。编辑部主任是编辑部的主管，发行部主任是发行部的主管，版权部主任是版权部的主管。童书团队负责人是童书团队的主管，渠道团队负责人是渠道团队的主管。编辑部还设校对员岗位。为新入职的林岚、顾遥、何青、沈乐和许宁建立成员档案。林岚担任编辑部主任，顾遥担任发行部主任并兼任渠道团队负责人。版权部主任暂时空缺。何青担任童书团队负责人，沈乐和许宁都担任校对员。林岚和沈乐主要归属编辑部，顾遥主要归属发行部，何青主要归属童书团队，许宁主要归属版权部。顾遥还属于渠道团队，许宁还属于编辑部。",
+    "members": [
+      "林岚",
+      "顾遥",
+      "何青",
+      "沈乐",
+      "许宁"
+    ]
+  },
+  {
+    "goal": "Please set up the organizational structure and staffing for **Oakwood Publishing** for the upcoming year. The company has three departments: the Editorial Department, the Sales and Distribution Department, and the Rights and Licensing Department. The Children’s Books Team reports to the Editorial Department, while the Channel Sales Team reports to the Sales and Distribution Department.\n\nEach department is headed by a director: the Editorial Director, the Director of Sales and Distribution, and the Director of Rights and Licensing, respectively. The Children’s Books Team is led by the Children’s Books Team Leader, and the Channel Sales Team is led by the Channel Sales Manager. The Editorial Department also has a Proofreader position.\n\nCreate member profiles for our five new hires: **Emily Carter, James Mitchell, Olivia Bennett, Daniel Foster, and Sophia Parker**. Emily Carter is the Editorial Director. James Mitchell is the Director of Sales and Distribution and also serves as the Channel Sales Manager. Leave the Director of Rights and Licensing position vacant for now. Olivia Bennett is the Children’s Books Team Leader. Daniel Foster and Sophia Parker are both Proofreaders.\n\nEmily Carter and Daniel Foster are primarily assigned to the Editorial Department, James Mitchell to the Sales and Distribution Department, Olivia Bennett to the Children’s Books Team, and Sophia Parker to the Rights and Licensing Department. James Mitchell is also a member of the Channel Sales Team, and Sophia Parker is also a member of the Editorial Department.",
+    "members": [
+      "Emily Carter",
+      "James Mitchell",
+      "Olivia Bennett",
+      "Daniel Foster",
+      "Sophia Parker"
+    ]
+  }
+]

@@ -185,6 +185,10 @@ class TaskLifecycle:
         planning_request = TaskRequest(goal=record['goal'], context=record.get('context'),
             conversationHistory=[ConversationMessage(**turn) for turn in history])
         planning_request._skill_reference = record.get('skill_reference')
+        saved = record.get('planning_facts') or {}
+        if (record['status'] == 'waiting_user' and recovery is None
+                and saved.get('revision') == record['revision']):
+            planning_request._planning_facts = saved.get('facts')
         prior = record.get('unapproved_draft') or {}
         prior_review = (record.get('response') or {}).get('goalReview')
         if (record['status'] == 'failed' and not record.get('execution_id') and recovery is None
@@ -256,6 +260,8 @@ class TaskLifecycle:
             updated = await self.tasks.update_one(dict(self.scope(record['_id'], actor),
                 revision=revision, status='planning'), {'$set': {
                     'status': state, 'response': stored, 'history': history, 'skill_reference': skill_reference,
+                    'planning_facts': {'revision': revision, 'facts': planning_request._planning_facts}
+                        if state == 'waiting_user' and recovery is None and planning_request._planning_facts else None,
                     'unapproved_draft': {'revision': revision, 'steps': planning_request._unapproved_draft}
                         if state == 'failed' and recovery is None and planning_request._unapproved_draft else None,
                     'updated_at': datetime.utcnow(), **recovery_update}})

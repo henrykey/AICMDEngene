@@ -27,6 +27,7 @@ class SkillReference(BaseModel):
 
 class TaskRequest(BaseModel):
     _skill_reference: Optional[Dict[str, str]] = PrivateAttr(default=None)
+    _planning_facts: Optional[Dict[str, Any]] = PrivateAttr(default=None)
     _unapproved_draft: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)
     _prior_draft: Optional[Dict[str, Any]] = PrivateAttr(default=None)
     _planning_sources: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)

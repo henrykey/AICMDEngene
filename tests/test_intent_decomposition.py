@@ -1037,3 +1037,75 @@ async def test_reference_retry_only_redrafts_current_group_with_scoped_indexes(b
     assert result['plan'][3]['params'] == good['params']
     assert [s['step'] for s in result['plan']] == [1, 2, 3, 4]
     assert result['intent_spans'][-1] == {'start': 2, 'end': 4}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('confirmed', [True, False])
+async def test_member_dependency_after_inserted_checks_and_disputed_review(confirmed):
+    from src.models.models import PlanStep
+    engine = PlanningEngine(None)
+    identity = {'username': 'sam', 'email': 'sam@example.invalid'}
+    create, assign = 'MCP.membership.create_member', 'MCP.membership.assign_role'
+    ref = '$.steps[2].response.id'
+    batches = [
+        ({'id': 'a', 'description': 'new member', 'depends_on': [], 'reserved_for_next': 'appoint'},
+         [{'command': create}, {'command': 'MCP.membership.list_members'}]),
+        ({'id': 'b', 'description': 'appoint', 'depends_on': ['a']}, [{'command': assign}])]
+    def covered(numbers):
+        return {'covered': True, 'requirements': [{'requirement': 'ok', 'steps': numbers}]}
+    dispute = dict(covered([4]), covered=False, question='Which member?', missing_requirements=['identity'])
+    engine._generate_plan_response = AsyncMock(side_effect=[json.dumps(x) for x in [
+        {'plan': [{'command': create, 'description': 'new', 'params': dict(identity, password='private-marker')}]},
+        {'plan': [{'command': assign, 'description': 'assign', 'params': {'member_id': ref, 'role_id': 7}}]},
+        covered([1, 2, 3]), dispute, covered([4]) if confirmed else dispute]])
+    plan = await engine._plan_each_intent(batches, 1, TaskRequest(goal='test'), None)
+    calls = engine._generate_plan_response.await_args_list
+    assert ref in str(calls[1].kwargs['messages'])
+    assert 'private-marker' not in str(calls[1].kwargs['messages'])
+    steps = [PlanStep(**s) for s in plan['plan']]
+    result = await engine._review_intent_slices(batches, plan['intent_spans'], steps, None)
+    assert result.covered is confirmed
+    assert len(calls) == 5
+    first, second = [json.loads(c.kwargs['messages'][-1]['content']) for c in calls[2:4]]
+    assert first['reserved_for_next'] == 'appoint'
+    assert second['dependency_steps'][2]['member_id_reference'] == ref
+    assert second['dependency_steps'][2]['identity'] == identity
+    assert second['dependency_steps'][1]['search'] == identity['email']
+    assert 'private-marker' not in str(calls[2:])
+
+
+@pytest.mark.parametrize('field', ['member_id', 'id'])
+def test_member_result_field(field):
+    draft = [{'command': 'POST /v2/members', 'params': {}},
+             {'command': 'MCP.membership.assign_role', 'params': {'member_id': f'$.steps[0].response.{field}'}}]
+    errors = PlanningEngine._draft_reference_errors(draft, 0, set())
+    assert bool(errors) == (field != 'id')
+
+
+@pytest.mark.asyncio
+async def test_cross_intent_http_member_reference_retry_preserves_selected_identity():
+    engine = PlanningEngine(None)
+    command = 'POST /v2/members/{id}/roles'
+    prior = [{'command': 'MCP.membership.create_member', 'step': i+1, 'result_index': i,
+              'identity': {'username': name}, 'member_id_reference': f'$.steps[{i}].response.id'}
+             for i, name in [(2, 'one'), (5, 'two')]]
+    engine._generate_plan_response = AsyncMock(side_effect=[json.dumps({'plan': [
+        {'command': command, 'description': 'appoint two', 'params': {
+            'path': {'id': '$.steps[5].response.' + field}, 'body': {'role_id': 7}}}]})
+        for field in ('member_id', 'id')])
+    result = await engine._draft_intent({'description': 'appoint two'}, [{'command': command}], 1, None, 6, prior)
+    retry = json.loads(engine._generate_plan_response.await_args.kwargs['messages'][-1]['content'])
+    assert retry['reference_errors'][0]['member_id_reference'] == prior[1]['member_id_reference']
+    assert result['plan'][0]['params']['path']['id'] == prior[1]['member_id_reference']
+
+
+@pytest.mark.parametrize('kind', ['org', 'role'])
+def test_dependency_distinguishes_requested_id_from_name_search(kind):
+    from src.services.planning_engine import _dependency_step
+    detail = _dependency_step({'description': 'check', 'command': f'GET /v2/{kind}s/{{id}}',
+                               'params': {'path': {'id': 84}, 'headers': {'Authorization': 'private'}}}, 3)
+    assert detail['requested_id'] == 84 and detail['id_reference'] == '$.steps[3].response.id'
+    assert 'private' not in str(detail)
+    lookup = _dependency_step({'description': 'find', 'command': f'MCP.membership.lookup_{kind}',
+                               'params': {'query': 'Design'}}, 3)
+    assert lookup['query'] == 'Design' and 'requested_id' not in lookup

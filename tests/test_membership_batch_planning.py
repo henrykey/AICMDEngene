@@ -613,3 +613,37 @@ async def test_broken_combined_rows_use_format_retry_without_business_question()
         await engine._verified_intent_details(TaskRequest(goal='设置会计、出纳。'),
             {'module': 'role', 'description': '设置岗位'}, {'text': '## 规划阶段指导\n### 资料提取\n提取'}, None)
     assert engine._generate_plan_response.await_count == 2
+
+
+def test_missing_members_have_individual_fill_in_rows_and_only_missing_fields():
+    from src.services.membership_batch_planning import missing_roster_inputs
+    rows = [['林岚', '', ''], ['Pat Lee', 'pat', ''], ['Lee', '', 'a@example.invalid'],
+            ['Complete', 'ok', 'ok@example.invalid']]
+    question = missing_roster_inputs([(group('m', '成员建档', rows), [])])
+    assert question.splitlines()[1:] == ['- 林岚　用户名 ____　邮箱 ____', '- Pat Lee　邮箱 ____', '- Lee　用户名 ____']
+    assert 'Complete' not in question and '@' not in question
+
+
+def test_checklist_binds_to_same_members_even_if_order_changes():
+    from src.services.membership_batch_planning import missing_roster_inputs, fill_roster_reply, MissingBatchInput
+    roster = group('m', '成员建档', [['One', '', ''], ['Two', '', '']])
+    question = missing_roster_inputs([(roster, [])])
+    reply = ({}, {'One': ['one', 'one@example.invalid'], 'Two': ['two', 'two@example.invalid']})
+    stale = group('m', '成员建档', [['One', '', ''], ['Three', '', '']])
+    with pytest.raises(MissingBatchInput):
+        fill_roster_reply([stale], question, ({}, {'One': reply[1]['One'], 'Three': reply[1]['Two']}))
+    roster['source_details']['batch']['rows'].reverse()
+    fill_roster_reply([roster], question, reply)
+    assert not missing_roster_inputs([(roster, [])])
+
+
+def test_publisher_roster_first_turn_checklists():
+    from pathlib import Path
+    from src.services.membership_batch_planning import missing_roster_inputs
+    fixtures = Path(__file__).parent / 'fixtures' / 'publisher_roster_clarification.json'
+    for case in json.loads(fixtures.read_text(encoding='utf-8')):
+        names = case['members']
+        assert len(set(names)) == 5 and all(name in case['goal'] for name in names)
+        roster = group('members', '成员建档', [[name, '', ''] for name in names])
+        question = missing_roster_inputs([(roster, [])])
+        assert question.splitlines()[1:] == [f'- {name}　用户名 ____　邮箱 ____' for name in names]

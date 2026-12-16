@@ -140,10 +140,15 @@ def check_position_list(intent, facts, batch):
     return True
 
 
-def batch_commands(batch):
+SEARCH = {ORG:'MCP.membership.list_orgs', POSITION:'MCP.membership.list_roles'}
+
+
+def batch_commands(batch, check_existing=False):
     action, rows = batch['action'], batch['rows']
     write = ACTIONS[action]
     names = [write, READ[write]]
+    if check_existing and write in SEARCH:
+        names.append(SEARCH[write])
     if write == POSITION and any(row[2] == '主管' for row in rows):
         names.extend([SUPERVISOR_WRITE, SUPERVISOR_READ])
     if write == MEMBER:
@@ -156,6 +161,7 @@ def batch_commands(batch):
 def missing_roster_inputs(intent_batches):
     """Collect missing inputs before building a partial proposal."""
     missing = []
+    checklist = []
     orgs = set()
     for intent, _ in intent_batches:
         batch = intent.get('source_details', {}).get('batch')
@@ -166,6 +172,8 @@ def missing_roster_inputs(intent_batches):
             name, target = row[:2]
             if operation == MEMBER and (not target or not row[2]):
                 missing.append('新成员的用户名和邮箱（按姓名对应）')
+                blanks = [label + ' ____' for label, value in zip(('用户名', '邮箱'), row[1:]) if not value]
+                checklist.append(f'- {name}　' + '　'.join(blanks))
             if operation in (ORG, POSITION, AFFILIATE):
                 if not target:
                     missing.append(f'“{name}”的所属组织')
@@ -174,7 +182,8 @@ def missing_roster_inputs(intent_batches):
             if operation == ORG:
                 orgs.add(name)
     if missing:
-        return '请补充' + '、'.join(dict.fromkeys(missing)) + '。'
+        summary = '请补充' + '、'.join(dict.fromkeys(missing)) + '。'
+        return '\n'.join([summary, *checklist])
 
 
 def parse_roster_reply(question, text):
@@ -237,7 +246,9 @@ def fill_roster_reply(intents, question, reply):
     for alias, name in aliases.items():
         question = question.replace(f'“{alias}”对应的唯一组织编号', f'“{name}”对应的唯一组织编号')
     def fields(text):
-        return sorted(text.removeprefix('请补充').removesuffix('。').split('、'))
+        summary, *rows = text.splitlines()
+        # Older saved questions had only the summary. New ones also bind each missing field.
+        return sorted(summary.removeprefix('请补充').removesuffix('。').split('、')), sorted(rows) if '\n' in question else []
 
     if not current or fields(question) != fields(current):
         raise MissingBatchInput('名单或待补充的资料已变化，请重新确认。')
@@ -323,6 +334,15 @@ class RosterPlan:
             if key in self.effects:
                 raise ValueError('Duplicate or conflicting roster operation')
             self.effects.add(key)
+            if intent.get('check_existing') and write in SEARCH:
+                if write == ORG and target.isdecimal() and ('root', target) not in self.effects:
+                    self.effects.add(('root', target))
+                    label = '核对本租户启用的公司根 ' + intent['company'] + '，范围或名称不符即停'
+                    n = add(READ[ORG], label, path={'id':int(target)})
+                    requirements.append(dict(requirement=label, verification_kind='query', steps=[n]))
+                label = f'按所属组织核对{name}，仅缺失时创建，已有唯一匹配则停止新建并改为复用，冲突即停'
+                n = add(SEARCH[write], label, search=name)
+                requirements.append(dict(requirement=label, verification_kind='query', steps=[n]))
             if write == ORG:
                 ref = pair(ORG, f'设置组织{name}，上级为{target}', dict(
                     name=name, parent_id=resolve(ORG, target), type={'部门': 'dept', '团队': 'team'}[row[2]]))
@@ -348,6 +368,8 @@ class RosterPlan:
                         raise MissingBatchInput(f'名单中有重复的{field}，请核对后补充。')
                     self.effects.add(identity)
                     label = f'核对{name}的{field}是否重复'
+                    if intent.get('check_existing'):
+                        label += '，重复或身份不明即停'
                     number = add(CHECK_MEMBER, label, search=value)
                     requirements.append(dict(requirement=label, verification_kind='query', steps=[number]))
                 ref = pair(MEMBER, f'创建成员{name}', dict(username=target, email=email, full_name=name))

@@ -26,6 +26,7 @@ from src.services.command_retriever import CommandRetriever
 from src.services.task_mode_selector import TaskModeSelector
 from src.mcp.registry import MCPRegistry
 
+from src.services import membership_facts as facts
 from src.services.membership_batch_planning import (
     check_position_list, valid_batch_shape, ROSTER_TYPES, canonical_rows, MEMBER, CHECK_MEMBER,
     RosterPlan, MissingBatchInput, SUPERVISOR_READ, SUPERVISOR_WRITE, batch_commands as required_contracts, valid_batch,
@@ -39,6 +40,36 @@ def resource_id_reference(command, index):
     field = {'GET /api/v1/resources/{systemCode}': 'id', 'MCP.membership.lookup_resource': 'resource_id',
              'MCP.membership.create_resource': 'id', 'POST /v2/resources': 'id'}.get(command)
     return f'$.steps[{index}].response.{field}' if field else None
+
+
+def _member_id_reference(command, index):
+    if command in (MEMBER, 'POST /v2/members'):
+        return f'$.steps[{index}].response.id'
+    if command == 'MCP.membership.get_member_id':
+        return f'$.steps[{index}].response.member_id'
+
+
+def _dependency_step(row, index):
+    """Only share identity fields needed to bind a later step, never the entire request."""
+    command, params = row['command'], row.get('params') or {}
+    item = dict(step=index + 1, result_index=index, description=row['description'], command=command)
+    ref = resource_id_reference(command, index)
+    if ref:
+        item['resource_id_reference'] = ref
+    member_ref = _member_id_reference(command, index)
+    if member_ref:
+        item['member_id_reference'] = member_ref
+    if command in (MEMBER, 'POST /v2/members'):
+        body = params if command == MEMBER else params.get('body') or {}
+        item['identity'] = {key: body[key] for key in ('username', 'email') if isinstance(body.get(key), str)}
+    elif command in (CHECK_MEMBER, 'GET /v2/members'):
+        item['search'] = params.get('search') if command == CHECK_MEMBER else (params.get('query') or {}).get('keyword')
+    elif command in ('GET /v2/orgs/{id}', 'GET /v2/roles/{id}'):
+        item['requested_id'] = (params.get('path') or {}).get('id')
+        item['id_reference'] = f'$.steps[{index}].response.id'
+    elif command in ('MCP.membership.lookup_role', 'MCP.membership.lookup_org'):
+        item['query'] = params.get('query')
+    return item
 
 
 class IntentClarification(Exception):
@@ -1079,6 +1110,54 @@ class PlanningEngine:
         response = await self._plan_task(request, tenant_id, user_id, auth_token, skill=skill)
         return response.model_copy(update={'skill_use': SkillReference(**skill['reference']) if skill else None})
 
+    async def _business_facts(self, request, skill, tenant_id, answer):
+        source = request.goal
+        try:
+            f = request._planning_facts
+            if not f:
+                messages = [{'role':'system', 'content':_guide(skill, '业务事实', '')},
+                            {'role':'user', 'content':source}]
+                for attempt in range(2):
+                    raw = await self._generate_plan_response(messages=messages, temperature=0.0,
+                        response_format={'type':'json_object'}, max_tokens=3200, retry_format=False)
+                    try:
+                        f = facts.parse_facts(raw)
+                        break
+                    except ValueError:
+                        if attempt:
+                            error = IntentFormatError('facts')
+                            error.stage = '提取业务事实'
+                            raise error from None
+            if f['kind'] == 'other':
+                facts.require(set(f) == {'kind'})
+                return None
+            facts.require(f['language'] in ('zh','en'))
+            if f['kind'] == 'list':
+                return facts.directories(f)
+            if f['kind'] == 'onboard':
+                return facts.setup(f, source, tenant_id)
+            intents = facts.roster(f, source)
+            conflicts = facts.disputed(f)
+            if conflicts:
+                excerpts = [part for part in re.split(r'(?<=[。.!?])\s*', source)
+                            if any(org in part for org in conflicts)]
+                result = await self._intent_evidence_response([
+                    {'role':'system', 'content':_guide(skill,'关系回查','')},
+                    {'role':'user', 'content':json.dumps([sorted(conflicts), excerpts], ensure_ascii=False)}])
+                facts.repair_heads(f, conflicts, result)
+                intents = facts.roster(f, source)
+            if answer:
+                try:
+                    facts.supplement(intents, f, answer)
+                except (ValueError, TypeError, KeyError, IndexError):
+                    raise MissingBatchInput(facts.form(f)) from None
+            request._planning_facts = f
+            return intents
+        except MissingBatchInput:
+            raise
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise IntentCoverageError('inconsistent') from None
+
     async def _plan_task(self, request: TaskRequest, tenant_id: int, user_id: str = None, auth_token: str = None, skill=None) -> TaskPlanResponse:
         # 1. Load Knowledge (Commands)
         command_set_names = request.context.command_set_names if request.context else None
@@ -1095,6 +1174,7 @@ class PlanningEngine:
         commands: List[Dict[str, Any]] = []
         retrieval_result = None
         intent_batches = []
+        structured = None
 
         if self.command_retriever:
             source_types = None
@@ -1117,7 +1197,15 @@ class PlanningEngine:
             objective = request
             full_source = None
             try:
-                if (skill and len(history) == 2 and history[0].role == 'assistant' and history[1].role == 'user'
+                use_facts = ('业务事实' in stages and uses_system and not source_types
+                             and not command_set_names and not request._prior_draft)
+                if use_facts and request._planning_facts and history and history[-1].role == 'user':
+                    answer = history[-1].content.strip()
+                    if answer.startswith('{') or '---|---|---|---|---|---' in answer:
+                        structured = await self._business_facts(request, skill, tenant_id, answer)
+                    else:
+                        request._planning_facts = None
+                if (not structured and skill and len(history) == 2 and history[0].role == 'assistant' and history[1].role == 'user'
                         and not source_types and uses_system):
                     if '补充资料' in stages and history[0].content.startswith('请补充'):
                         reply, changes = await self._roster_values(history[0].content, history[1].content, skill)
@@ -1127,17 +1215,22 @@ class PlanningEngine:
                         history = [ConversationMessage(role='user', content=changes)] if changes else []
                 if history != list(request.conversation_history or []):
                     objective = request.model_copy(update={'conversation_history': history})
-                if skill and len(request.goal) + sum(len(t.content) for t in history if t.role == 'user') > 2000:
+                if not structured and skill and len(request.goal) + sum(len(t.content) for t in history if t.role == 'user') > 2000:
                     window = await llm_client.planning_context_window(tenant_id, user_id, auth_token)
                     original = objective
                     objective = await self._prepare_planning_text(original, window, skill=skill)
                     if objective is not original:
                         full_source = (original, window)
-                if reply and objective.conversation_history and '业务清单' not in _skill_sections(skill)[1]:
+                if use_facts and not structured and not history and not reply:
+                    structured = await self._business_facts(objective, skill, tenant_id, None)
+                    request._planning_facts = objective._planning_facts
+                if structured:
+                    intents = structured
+                elif reply and objective.conversation_history and '业务清单' not in _skill_sections(skill)[1]:
                     intents = await self._revise_roster_intents(objective, skill)
                 else:
                     intents = await self._decompose_business_intents(objective, skill) if skill else None
-                if intents:
+                if intents and not structured:
                     await self._review_intent_inventory(objective, intents, skill, full_source)
                     if reply:
                         fill_roster_reply(intents, request.conversation_history[-2].content, reply)
@@ -1175,29 +1268,33 @@ class PlanningEngine:
                 if (intents and intent_index + 1 < len(intents) and '逐项选取' in _skill_sections(skill)[1]
                         and intents[intent_index]['id'] in intents[intent_index + 1]['depends_on']):
                     boundary['reserved_for_next'] = intents[intent_index + 1]['description']
-                required = required_contracts(roster) if roster else []
+                required = required_contracts(roster, bool(structured)) if roster else []
+                if detail.get('fixed'):
+                    required = list(dict.fromkeys(row['command'] for row in facts.fixed_plan(detail['fixed'])[0]))
                 if required:
                     search_queries = [name for name in required if name not in combined_raw]
                 else:
                     search_queries = await self._command_search_queries(
                         intent_goal, None if intents else request.conversation_history, skill, **boundary)
                 try:
-                    batch = await self.command_retriever.retrieve(
-                        goal=intent_goal,
-                        search_queries=search_queries,
-                        tenant_id=tenant_id,
-                        candidate_limit=request.context.candidate_limit if request.context else None,
-                        source_types=source_types,
-                        source_names=preferred_server_names,
-                        user_id=user_id,
-                        auth_token=auth_token,
-                        preferred_backend=request.context.retrieval_backend if request.context else None,
-                    ) if search_queries else {}
+                    batch = {}
+                    for offset in range(0, len(search_queries), 8):
+                        batch = await self.command_retriever.retrieve(
+                            goal=intent_goal,
+                            search_queries=search_queries[offset:offset+8],
+                            tenant_id=tenant_id,
+                            candidate_limit=request.context.candidate_limit if request.context else None,
+                            source_types=source_types,
+                            source_names=preferred_server_names,
+                            user_id=user_id,
+                            auth_token=auth_token,
+                            preferred_backend=request.context.retrieval_backend if request.context else None,
+                        )
+                        for row in batch.get('raw_candidates') or batch.get('prompt_candidates') or []:
+                            combined_raw[row['command']] = row
                 except Exception as e:
                     logger.error("Planning _plan_task failed error_type=%s", type(e).__name__)
                     raise RuntimeError(f"Unable to plan because DocIntel is unavailable: {e}") from e
-                for row in batch.get('raw_candidates') or batch.get('prompt_candidates') or []:
-                    combined_raw[row['command']] = row
                 if required:
                     limit = request.context.candidate_limit if request.context else None
                     if (limit and len(required) > limit) or any(
@@ -1212,9 +1309,9 @@ class PlanningEngine:
                 if not batch_commands:
                     raise RuntimeError("Unable to plan because DocIntel returned no command candidates for an intent")
                 if intents:
-                    intent = intents[intent_index]
+                    intent = dict(intents[intent_index], **boundary)
                     if batch.get('query_contracts'):
-                        intent = dict(intent, query_contracts=batch['query_contracts'], **boundary)
+                        intent['query_contracts'] = batch['query_contracts']
                     intent_batches.append((intent, batch_commands))
                 for row in batch.get('prompt_candidates') or []:
                     combined_prompt[row['command']] = row
@@ -1265,7 +1362,7 @@ class PlanningEngine:
         include_system_state = request.context.include_system_state if request.context else None
         should_load_system_state = include_system_state if include_system_state is not None else self._should_load_system_state(commands)
         system_state_info = None
-        if should_load_system_state:
+        if should_load_system_state and not structured:
             system_state_info = await self._get_system_state(request.goal, tenant_id, auth_token=auth_token)
             retrieval_diagnostics["system_state_loaded"] = True
         elif retrieval_diagnostics is not None:
@@ -1310,7 +1407,7 @@ class PlanningEngine:
                         retry_response = await self._retry_compact_plan_with_llm(prompt_messages)
                         plan_data = self._parse_plan_json(retry_response)
             # Planner-stage semantic org dedup guard
-            existing_orgs = await self._get_existing_orgs(tenant_id, auth_token)
+            existing_orgs = [] if structured else await self._get_existing_orgs(tenant_id, auth_token)
             guard_question = self._apply_org_creation_safeguard(plan_data, existing_orgs)
             if guard_question:
                 assistant_message, user_plan = self._build_user_plan_summary(
@@ -1995,12 +2092,16 @@ class PlanningEngine:
                 predecessors.update(ancestors[parent])
             ancestors[intent['id']] = predecessors
             prior_positions = sorted(number for parent in predecessors for number in intent_positions[parent])
-            if intent.get('source_details', {}).get('batch'):
-                expected, checks = roster.expand(intent, start, predecessors)
+            fixed = intent.get('source_details', {}).get('fixed')
+            if fixed or intent.get('source_details', {}).get('batch'):
+                expected, checks = facts.fixed_plan(fixed) if fixed else roster.expand(intent, start, predecessors)
                 if len(expected) != len(current) or any(
                         actual.command != row['command'] or actual.params != row['params']
                         for actual, row in zip(current, expected)):
                     raise ValueError('Roster operations or readbacks differ from the verified intent')
+                if fixed:
+                    for check in checks:
+                        check['steps'] = [n + start for n in check['steps']]
                 requirements.extend(checks)
                 intent_positions[intent['id']] = list(range(start + 1, end + 1))
                 contract_by_command.update({c['command']: c for c in contracts})
@@ -2009,9 +2110,7 @@ class PlanningEngine:
             for number in prior_positions:
                 prior_step = steps[number - 1]
                 prior_contract = contract_by_command.get(prior_step.command, {})
-                dependency_steps.append({'step': number, 'result_index': number - 1,
-                    'description': prior_step.description, 'command': prior_step.command,
-                    'resource_id_reference': resource_id_reference(prior_step.command, number - 1),
+                dependency_steps.append({**_dependency_step(prior_step.model_dump(), number - 1),
                     'response_schema': prior_contract.get('response_schema'),
                     'output_description': prior_contract.get('output_description')})
             intent_positions[intent['id']] = list(range(start + 1, end + 1))
@@ -2025,6 +2124,7 @@ class PlanningEngine:
                     return [redact(item) for item in value]
                 return value
             payload = {'intention': intent['description'], 'constraints': intent.get('global_constraints', []),
+                **{key: intent[key] for key in ('reserved_for_next', 'source_details') if key in intent},
                 'dependency_intents': intent.get('depends_on', []), 'dependency_steps': dependency_steps,
                 'steps': [dict(step.model_dump(), result_index=start + index) for index, step in enumerate(current)],
                 'contracts': contracts}
@@ -2052,6 +2152,13 @@ class PlanningEngine:
                     accounted = referenced | set(review.unrequested_steps)
                     if not accounted <= valid or (not review.question and accounted != valid):
                         raise ValueError('Intent coverage references invalid or incomplete steps')
+                    if not review.covered and not attempt and (dependency_steps or intent.get('reserved_for_next')):
+                        messages = messages + [{'role': 'user', 'content': json.dumps({
+                            'recheck': True, 'allowed_step_numbers': sorted(valid),
+                            'disputed_steps': review.unrequested_steps,
+                            'missing_requirements': review.missing_requirements,
+                            'question': review.question}, ensure_ascii=False)}]
+                        continue
                     break
                 except ValueError:
                     if attempt:
@@ -2140,6 +2247,8 @@ class PlanningEngine:
     async def _plan_each_intent(self, intent_batches, tenant_id, request, skill):
         """Build a single existing-format plan from ordered, scoped intent drafts."""
         question = missing_roster_inputs(intent_batches)
+        if question and request._planning_facts:
+            question = facts.form(request._planning_facts)
         if question:
             return {'question': question, 'plan': [], 'confidence': 0.0}
         steps = []
@@ -2156,20 +2265,23 @@ class PlanningEngine:
                 predecessors.update(ancestors[parent])
             ancestors[intent['id']] = predecessors
             prior_indexes = sorted(index for parent in predecessors for index in intent_steps[parent])
-            prior = [dict(step=steps[index]['step'], result_index=index,
-                          description=steps[index]['description'], command=steps[index]['command'])
-                     for index in prior_indexes]
-            for dependency in prior:
-                ref = resource_id_reference(dependency['command'], dependency['result_index'])
-                if ref:
-                    dependency['resource_id_reference'] = ref
+            prior = [_dependency_step(steps[index], index) for index in prior_indexes]
             first_index = len(steps)
-            if intent.get('source_details', {}).get('batch'):
+            fixed = intent.get('source_details', {}).get('fixed')
+            if fixed:
+                draft, _ = facts.fixed_plan(fixed)
+                data = {'confidence':1.0}
+                if 'directory' not in fixed:
+                    data['risk_assessment'] = {'level':'high','message':'身份、范围或权限不符即停，不盲重试。'}
+            elif intent.get('source_details', {}).get('batch'):
                 try:
                     draft, _ = roster.expand(intent, first_index, predecessors)
                 except MissingBatchInput as error:
                     return {'question': str(error), 'plan': [], 'confidence': 0.0}
                 data = {'risk_assessment': {'level': 'high', 'message': '请核对名单、组织和岗位关系后确认。'}}
+                if intent.get('check_existing'):
+                    data['confidence'] = 1.0
+                    data['risk_assessment']['message'] = '仅适用于查重无匹配。已有对象须停止新建并重拟复用方案，冲突或无权限即停。'
             else:
                 data = await self._draft_intent(intent, commands, tenant_id, skill, first_index, prior)
                 if data.get('question'):
@@ -2222,9 +2334,22 @@ class PlanningEngine:
                 'intent_spans': intent_spans}
 
     @classmethod
-    def _draft_reference_errors(cls, draft, first_index, prior_indexes):
+    def _draft_reference_errors(cls, draft, first_index, prior_indexes, prior=()):
         errors = []
+        member_refs = {item['result_index']: item['member_id_reference']
+                       for item in prior if 'member_id_reference' in item}
         for index, row in enumerate(draft, first_index):
+            params = row.get('params') or {}
+            if isinstance(params, dict):
+                member = params.get('member_id')
+                if ' /v2/members/{id}' in row['command']:
+                    member = (params.get('path') or {}).get('id')
+                match = re.match(r'^\$\.steps\[(\d+)\]', member) if isinstance(member, str) else None
+                expected = member_refs.get(int(match[1])) if match else None
+                if expected and member != expected:
+                    errors.append({'step': index + 1, 'command': row['command'], 'member_id_reference': expected})
+                if ref := _member_id_reference(row['command'], index):
+                    member_refs[index] = ref
             try:
                 refs = cls._intent_references(row.get('params'))
             except ValueError:
@@ -2286,7 +2411,7 @@ class PlanningEngine:
                                                     or row['command'] not in allowed)]
             if draft and not invalid and all(isinstance(row, dict) for row in draft):
                 prior_indexes = {item['result_index'] for item in prior}
-                errors = self._draft_reference_errors(draft, first_index, prior_indexes)
+                errors = self._draft_reference_errors(draft, first_index, prior_indexes, prior)
                 if not errors:
                     return data
                 if attempt:
