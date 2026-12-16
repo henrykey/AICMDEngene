@@ -29,6 +29,7 @@ from src.services.task_mode_selector import TaskModeSelector
 from src.mcp.registry import MCPRegistry
 
 from src.services import membership_facts as facts
+from src.services.system_command_library import LIBRARY_NAME
 from src.services.membership_directory import company_paths, read_directory
 from src.services.membership_batch_planning import (
     check_position_list, valid_batch_shape, ROSTER_TYPES, canonical_rows, MEMBER, CHECK_MEMBER,
@@ -1402,6 +1403,20 @@ class PlanningEngine:
                     if binding.get('confirmed') is not True or len(binding) != 1:
                         facts.require(set(binding) == {'question'})
                         f = {'kind': 'clarify', 'question': binding['question']}
+            if f['kind'] in facts.RESOURCE_FACTS:
+                facts.require(f['language'] in ('zh', 'en'))
+                if answer:
+                    return None
+                intent = facts.resource_intent(f, source, tenant_id)
+                if f['kind'] == 'resource_lookup':
+                    return intent
+                binding = await self._intent_evidence_response([
+                    {'role': 'system', 'content': _guide(skill, '资源写入核对', '')},
+                    {'role': 'user', 'content': json.dumps({'goal': source, 'facts': f}, ensure_ascii=False)}])
+                if binding.get('confirmed') is True and len(binding) == 1:
+                    return intent
+                facts.require(set(binding) == {'question'})
+                f = {'kind': 'clarify', 'question': binding['question']}
             if f['kind'] == 'clarify':
                 question = f.get('question')
                 facts.require(set(f) == {'kind', 'question'} and isinstance(question, str)
@@ -1481,7 +1496,6 @@ class PlanningEngine:
             # Membership planning is decomposed before command retrieval. Other consumers
             # retain their existing command-search contract.
             library = getattr(self.command_retriever, 'system_library', None)
-            from src.services.system_command_library import LIBRARY_NAME
             uses_system = library is not None and (not preferred_server_names or
                 bool({'membership', LIBRARY_NAME}.intersection(preferred_server_names)))
             history = list(request.conversation_history or [])
@@ -1828,6 +1842,13 @@ class PlanningEngine:
     async def _select_retrieved_commands(self, goal, queries, retrieval, skill=None, *, intent=False):
         selected = retrieval.get('prompt_candidates', [])
         raw = retrieval.get('raw_candidates') or selected
+        if ('资源写入核对' in _skill_sections(skill)[1] and
+                any(row.get('sourceName') == LIBRARY_NAME and row.get('command') == 'GET /v2/resources'
+                    and row.get('available') is not False for row in raw)):
+            raw = [row for row in raw if not (row.get('sourceName') == LIBRARY_NAME
+                   and row.get('command') == 'GET /api/v1/resources/{systemCode}')]
+            if len(raw) == 1:
+                selected = raw
         # A count limit does not bound the size of full command contracts.
         # Rerank every multi-candidate set before expanding its selected schemas.
         per_query = intent and bool(queries) and '逐项选取' in _skill_sections(skill)[1]
@@ -2574,7 +2595,7 @@ class PlanningEngine:
             if fixed:
                 draft, _ = facts.fixed_plan(fixed)
                 data = {'confidence':1.0}
-                if 'directory' not in fixed:
+                if 'directory' not in fixed and intent['id'] != 'resource_lookup':
                     data['risk_assessment'] = {'level':'high','message':'身份、范围或权限不符即停，不盲重试。'}
             elif intent.get('source_details', {}).get('batch'):
                 try:
@@ -3650,12 +3671,28 @@ Do not ask the user to supply or change this tenant, and do not override it with
             return await self._scoped_repair_task(request, recovery, tenant_id, user_id, auth_token)
 
     async def _scoped_repair_task(self, request, recovery, tenant_id, user_id, auth_token):
-        repaired = await self.repair_plan(goal=request.goal, tenant_id=tenant_id,
-            failed_plan=recovery['completed_steps'] + [dict(step, status='not_completed') for step in recovery['remaining']],
-            failure_summary='已完成步骤由系统保留，只需规划未完成部分。失败记录：' + json.dumps(recovery['failures'], ensure_ascii=False)
-                + '；原目标未覆盖事项：' + json.dumps(recovery.get('missing_requirements', []), ensure_ascii=False),
-            conversation_history=[turn.model_dump() for turn in request.conversation_history or []],
-            user_id=user_id, auth_token=auth_token, context=request.context, skill_reference=request._skill_reference)
+        if recovery.get('resource_readback'):
+            turns = request.conversation_history or []
+            skill = await self._load_skill(tenant_id, user_id, auth_token, request._skill_reference)
+            reference = skill['reference'] if skill else None
+            if not turns or turns[-1].role != 'user':
+                raise ValueError('Resource readback requires a user request')
+            reply = TaskRequest(goal=turns[-1].content, context=request.context)
+            candidate = await self._plan_task(reply, tenant_id, user_id, auth_token, skill=skill)
+            rows = candidate.plan or []
+            if (candidate.type != 'plan_ready' or len(rows) != 1 or rows[0].command != 'GET /v2/resources'
+                    or rows[0].params != recovery['resource_readback']):
+                return TaskPlanResponse(type='clarification_needed', confidence=0, skillUse=reference,
+                    question='资源已创建。请确认要按原系统代码查询当前租户的资源列表，保留已完成的创建结果。')
+            repaired = dict(plan=[rows[0].model_dump()], confidence=candidate.confidence, skill_use=reference,
+                            plan_description='保留原创建结果，仅按原系统代码查回资源。')
+        else:
+            repaired = await self.repair_plan(goal=request.goal, tenant_id=tenant_id,
+                failed_plan=recovery['completed_steps'] + [dict(step, status='not_completed') for step in recovery['remaining']],
+                failure_summary='已完成步骤由系统保留，只需规划未完成部分。失败记录：' + json.dumps(recovery['failures'], ensure_ascii=False)
+                    + '；原目标未覆盖事项：' + json.dumps(recovery.get('missing_requirements', []), ensure_ascii=False),
+                conversation_history=[turn.model_dump() for turn in request.conversation_history or []],
+                user_id=user_id, auth_token=auth_token, context=request.context, skill_reference=request._skill_reference)
         steps = [] if repaired.get('question') else [PlanStep(**step) for step in repaired.get('plan') or []]
         goal_review = None
         if steps and not repaired.get('question'):

@@ -70,7 +70,7 @@ class CommandRetriever:
             needed.append('GET /v2/permissions')
         if 'POST /v2/permissions/check' in names:
             needed.append('POST /v2/authz/check')
-        if needed and 'GET /api/v1/resources/{systemCode}' in names:
+        if names.intersection({'GET /api/v1/resources/{systemCode}', 'POST /v2/resources'}):
             needed.append('GET /v2/resources')
         return candidates + [inventory[name] for name in needed if name not in names and name in inventory
                              and inventory[name]['sourceType'] == 'command'

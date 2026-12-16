@@ -153,3 +153,31 @@ def test_repair_prompt_supplies_authenticated_tenant_instead_of_asking_user(tena
         'List the first five members of this tenant.', [], tenant_id, [], 'Read failed404')
     assert f"Current Authenticated Tenant ID: {tenant_id}" in messages[0]['content']
     assert 'Do not ask the user to supply or change this tenant' in messages[0]['content']
+
+
+@pytest.mark.parametrize("change", ["", "tenant", "code", "login", "rollback", "unknown"])
+def test_g64_only_recover_exact_read(change):
+    execution, steps = fixture()
+    steps[0].command = "POST /v2/resources"
+    steps[1].command = "GET /api/v1/resources/{systemCode}"
+    steps[0].response_data = dict(id=31, tenant_id=7, system_code="book.open")
+    steps[1].failure = {"status": 403}
+    headers = {"X-Tenant-ID": 7}
+    execution.original_plan = [
+        dict(CREATE, command=steps[0].command, params=dict(headers=headers, body=dict(system_code="book.open"))),
+        dict(READ, command=steps[1].command, params=dict(path=dict(systemCode="book.open")))]
+    if change == "tenant": steps[0].response_data["tenant_id"] = 8
+    if change == "code": steps[0].response_data["system_code"] = "other"
+    if change == "login": steps[1].failure["status"] = 401
+    if change == "rollback": steps[0].rollback_status = "success"
+    if change == "unknown": execution.unknown_steps = 1
+    if change:
+        with pytest.raises(HTTPException):
+            repair_snapshot(execution, steps)
+        return
+    snapshot = repair_snapshot(execution, steps)
+    read = dict(READ, command="GET /v2/resources", params=dict(headers=headers, query=dict(system_code="book.open")))
+    assert repaired_plan(snapshot, [read]) == [execution.original_plan[0], read]
+    for suffix in ([CREATE], [read, read], [READ], [dict(read, params=dict(query=dict(system_code="other")))]):
+        with pytest.raises(ValueError):
+            repaired_plan(snapshot, suffix)

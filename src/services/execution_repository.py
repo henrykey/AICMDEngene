@@ -6,7 +6,7 @@ from pymongo.errors import DuplicateKeyError
 from datetime import datetime, timedelta
 from hashlib import sha256
 
-from src.services.execution_replanning import repair_snapshot
+from src.services.execution_replanning import repair_snapshot, validate_resource_suffix
 
 from src.models.execution import (
     ExecutionRecord,
@@ -72,6 +72,7 @@ class ExecutionRepository:
             snapshot = repair_snapshot(source, await self.get_steps(source.id), getattr(self, 'mcp_registry', None),
                 allow_goal_completion=source.status == ExecutionStatus.COMPLETED)
             preserved_steps = len(snapshot['prefix'])
+            validate_resource_suffix(snapshot, plan[preserved_steps:])
             if plan[:preserved_steps] != snapshot['prefix']:
                 raise ValueError('Completed plan prefix changed')
         execution = ExecutionRecord(

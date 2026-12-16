@@ -38,7 +38,7 @@ MANAGER = dict(id=1, tenantId=1, name="Association", type="container", isTenant=
 ROOT = dict(id=504, isTenant=False, tenantId=1, name="Acme", type="company", parentId=None, active=True)
 
 
-SKILL = {"text": "## 规划阶段指导\n### 业务事实\nextract\n### 关系回查\ncheck\n### 多轮资料\nunderstand reply\n### 指代核对\ncheck reference\n### 公司归属澄清\nselect company path"}
+SKILL = {"text": "## 规划阶段指导\n### 业务事实\nextract\n### 资源写入核对\nverify\n### 关系回查\ncheck\n### 多轮资料\nunderstand reply\n### 指代核对\ncheck reference\n### 公司归属澄清\nselect company path"}
 
 
 async def plan(engine, req):
@@ -914,3 +914,89 @@ async def test_corrected_company_must_be_in_reply_and_directory(replacement):
         assert [s.params["email"] for s in result.plan if s.command == MEMBER] == ["may@example.invalid", "jo@example.invalid"]
     else:
         assert not result.plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("create", [True, False])
+async def test_g64_exact_resource(create):
+    info = dict(kind="resource_lookup", language="zh", system_code="book.open")
+    if create:
+        info.update(kind="resource_create", name="图书", type="function", access_mode="whitelist")
+    goal = ("新建白名单功能资源图书，" if create else "") + "按系统代码 book.open 查回"
+    result = await plan(engine_with(info, {"confirmed": True}), TaskRequest(goal=goal))
+    assert result.type == "plan_ready" and result.goal_review.covered
+    assert [s.command for s in result.plan] == ["POST /v2/resources"] * create + ["GET /v2/resources"]
+    assert result.plan[-1].params["query"] == {"system_code": "book.open"}
+    assert all(s.params["headers"] == {"X-Tenant-ID": 1} for s in result.plan)
+
+
+@pytest.mark.asyncio
+async def test_g64_single_role_allow():
+    info = dict(kind="role_read_grant", language="en", role_id=84, resource_id=19)
+    result = await plan(engine_with(info, {"confirmed": True}), TaskRequest(goal="Allow role 84 read-only access to resource 19 and check the grant."))
+    assert result.type == "plan_ready" and result.goal_review.covered
+    assert [s.command for s in result.plan] == ["POST /v2/permissions", "GET /v2/permissions"]
+    scope = dict(subject_type="role", subject_id=84, resource_id=19)
+    assert result.plan[0].params["body"] == dict(scope, grant_type="allow", rwx_mask=1)
+    assert result.plan[1].params["query"] == dict(scope, page=1, page_size=20)
+
+
+@pytest.mark.asyncio
+async def test_g64_unavailable_readback_blocks_grant():
+    eng = engine_with(dict(kind="role_read_grant", language="zh", role_id=7, resource_id=11), {"confirmed": True})
+    eng.command_retriever.retrieve.side_effect = None
+    eng.command_retriever.retrieve.return_value = dict(raw_candidates=[dict(command="POST /v2/permissions", sourceName=LIBRARY_NAME)])
+    result = await plan(eng, TaskRequest(goal="给角色7资源11只读授权并查回"))
+    assert not result.plan
+
+
+@pytest.mark.asyncio
+async def test_g64_swapped_ids_require_clarification():
+    eng = engine_with(dict(kind="role_read_grant", language="zh", role_id=11, resource_id=7),
+                      {"question": "请确认授权对象。"})
+    result = await plan(eng, TaskRequest(goal="给角色7资源11只读授权并查回"))
+    assert result.type == "clarification_needed" and not result.plan
+    eng.command_retriever.retrieve.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fields,goal", [
+    (dict(kind="resource_lookup", system_code="book"), "查 book.open"),
+    (dict(kind="role_read_grant", role_id=8, resource_id=12), "角色88 资源12"),
+    (dict(kind="role_read_grant", role_id=8, resource_id=12), "角色8 资源code.12"),
+    (dict(kind="role_read_grant", role_id=8, resource_id=12, until="tomorrow"), "角色8 资源12"),
+])
+def test_g64_does_not_expand_or_drop_scope(fields, goal):
+    from src.services.membership_facts import resource_intent
+    with pytest.raises(ValueError):
+        resource_intent(dict(fields, language="zh"), goal, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["book.open", "other.code"])
+async def test_g64_repair_uses_only_explicit_matching_reply(code):
+    from src.models.models import GoalCoverageReview
+    eng = engine_with(dict(kind="resource_lookup", language="zh", system_code=code))
+    eng._load_skill = AsyncMock(return_value=dict(SKILL, reference=None))
+    eng._review_goal_coverage = AsyncMock(return_value=GoalCoverageReview(
+        covered=True, requirements=[dict(requirement="创建并核对", steps=[1, 2])]))
+    req = TaskRequest(goal="新建资源并查回", conversationHistory=[dict(role="user", content="只按系统代码查回 " + code)])
+    recovery = dict(resource_readback={"headers": {"X-Tenant-ID": 1}, "query": {"system_code": "book.open"}},
+                    prefix=[dict(step=1, command="POST /v2/resources", description="创建")], completed_steps=[{}])
+    result = await eng._scoped_repair_task(req, recovery, 1, "actor", "fixture")
+    if code == "book.open":
+        assert result.type == "plan_ready" and [s.command for s in result.plan] == ["GET /v2/resources"]
+        assert result.goal_review.requirements[0].steps == [1, 2]
+    else:
+        assert result.type == "clarification_needed" and not result.plan
+
+
+@pytest.mark.asyncio
+async def test_g64_only_published_tenant_contract_replaces_legacy_read():
+    from src.services.command_retriever import CommandRetriever
+    legacy, current = [dict(command=name, sourceName=LIBRARY_NAME, sourceType="command")
+                       for name in ("GET /api/v1/resources/{systemCode}", "GET /v2/resources")]
+    candidates = CommandRetriever._grant_contracts([legacy], {current["command"]: current}, None)
+    assert candidates == [legacy, current]
+    retrieval = dict(raw_candidates=candidates, prompt_candidates=[legacy])
+    assert await engine_with()._select_retrieved_commands("查资源", [], retrieval, SKILL) == [current]
+    assert CommandRetriever._grant_contracts([legacy], {current["command"]: dict(current, available=False)}, None) == [legacy]

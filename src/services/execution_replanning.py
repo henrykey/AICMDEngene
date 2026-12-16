@@ -20,6 +20,32 @@ def read_only_command(command, registry=None, *, params=None):
         'create', 'update', 'delete', 'assign', 'grant', 'revoke', 'management', 'security', 'dangerous_tool'})
 
 
+def _denied_resource_read(execution, steps):
+    if (execution.status != 'partial_failed' or execution.unknown_steps or len(steps) != 2
+            or steps[0].command != 'POST /v2/resources' or steps[0].status != 'success'
+            or steps[1].command != 'GET /api/v1/resources/{systemCode}' or steps[1].status != 'failed'
+            or steps[1].failure.get('status') != 403):
+        return None
+    created = steps[0].response_data
+    if not isinstance(created, dict) or not created.get('id') or created.get('tenant_id') != execution.tenant_id:
+        return None
+    code = created.get('system_code')
+    write, read = (row.get('params', {}) for row in execution.original_plan)
+    if (not isinstance(code, str) or not code.strip()
+            or write.get('headers') != {'X-Tenant-ID': execution.tenant_id}
+            or write.get('body', {}).get('system_code') != code
+            or read != {'path': {'systemCode': code}}):
+        return None
+    return {'headers': {'X-Tenant-ID': execution.tenant_id}, 'query': {'system_code': code}}
+
+
+def validate_resource_suffix(snapshot, suffix):
+    params = snapshot.get('resource_readback')
+    if params and (len(suffix) != 1 or suffix[0].get('command') != 'GET /v2/resources'
+                   or suffix[0].get('params') != params):
+        raise ValueError('只能在当前租户按创建成功的资源系统代码查回一次。')
+
+
 def repair_snapshot(execution, steps, registry=None, *, allow_goal_completion=False):
     if execution.cancel_requested or (execution.status not in {'failed', 'partial_failed'}
             and not (allow_goal_completion and execution.status == 'completed')):
@@ -27,6 +53,7 @@ def repair_snapshot(execution, steps, registry=None, *, allow_goal_completion=Fa
     steps = sorted(steps, key=lambda step: step.step_number)
     if len(steps) != len(execution.original_plan) or [step.step_number for step in steps] != list(range(1, len(steps) + 1)):
         raise HTTPException(409, '步骤记录不完整，不能安全改计划。')
+    resource_readback = _denied_resource_read(execution, steps)
     prefix = []
     for definition, step in zip(execution.original_plan, steps):
         if definition.get('command') != step.command:
@@ -37,7 +64,7 @@ def repair_snapshot(execution, steps, registry=None, *, allow_goal_completion=Fa
             prefix.append(deepcopy(definition))
         elif step.status not in {'failed', 'skipped', 'pending'}:
             raise HTTPException(409, '存在未知操作结果，请先核对，不能重做任务。')
-        elif step.failure.get('status') in {401, 403}:
+        elif step.failure.get('status') in {401, 403} and not resource_readback:
             raise HTTPException(409, '当前身份权限不足，请处理授权后再继续。')
         elif not read_only_command(step.command, registry) and step.dispatched is not False:
             raise HTTPException(409, '存在未确认的写入结果，请先核对。')
@@ -46,7 +73,7 @@ def repair_snapshot(execution, steps, registry=None, *, allow_goal_completion=Fa
         raise HTTPException(409, '只有完整成功且目标仍未完成的执行可补规划。')
     if len(prefix) == len(steps) and not goal_completion:
         raise HTTPException(409, '已执行的任务应核验结果，无需重新执行。')
-    return {'source_execution_id': execution.id, 'prefix': prefix, 'goal_completion': goal_completion,
+    return {'resource_readback': resource_readback, 'source_execution_id': execution.id, 'prefix': prefix, 'goal_completion': goal_completion,
             'completed_steps': [step.model_dump(include={'step_number', 'command', 'description', 'status',
                 'response_data', 'result_content'}) for step in steps[:len(prefix)]],
             'remaining': deepcopy(execution.original_plan[len(prefix):]),
@@ -89,6 +116,7 @@ def distinct_writes(left, right):
 def repaired_plan(snapshot, suffix, registry=None, goal_review=None):
     if not suffix:
         raise ValueError('尚未形成剩余工作的可执行方案，请补充业务资料。')
+    validate_resource_suffix(snapshot, suffix)
     goal_completion = snapshot.get('goal_completion', False)
     if goal_completion:
         try:

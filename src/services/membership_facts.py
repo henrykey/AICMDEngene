@@ -44,9 +44,12 @@ def document(raw):
     return data
 
 
+RESOURCE_FACTS = ("resource_lookup", "resource_create", "role_read_grant")
+
+
 def parse_facts(raw):
     data = document(raw)
-    require(data.get("kind") in ("other", "onboard", "roster", "list", "clarify", "revoke_record"))
+    require(data.get("kind") in ("other", "onboard", "roster", "list", "clarify", "revoke_record", *RESOURCE_FACTS))
     return data
 
 
@@ -148,7 +151,53 @@ def revoke_record(f, source, answer):
                  source_details={"fixed": {"record_id": record_id, "label": label}})]
 
 
+def resource_intent(f, source, tenant):
+    kind = f["kind"]
+    if kind == "role_read_grant":
+        require(set(f) == {"kind", "language", "role_id", "resource_id"})
+        role, resource = number(f["role_id"]), number(f["resource_id"])
+        ids = re.findall(r"(?<![A-Za-z0-9_.-])[1-9][0-9]*(?![A-Za-z0-9_-]|\.[A-Za-z0-9])", source)
+        require(sorted(ids) == sorted([str(role), str(resource)]))
+        label = f"授予角色 {role} 对资源 {resource} 的只读权限并核对"
+        fixed = dict(scope=dict(subject_type="role", subject_id=role, resource_id=resource))
+    else:
+        fields = {"kind", "language", "system_code"}
+        code = f["system_code"]
+        evidence(code, source)
+        require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", code)
+                and re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(code) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])", source))
+        fixed = dict(system_code=code)
+        label = f"查询资源 {code}"
+        if kind == "resource_create":
+            fields.update(("name", "type", "access_mode"))
+            evidence(f["name"], source)
+            require(f["type"] in ("function", "data") and f["access_mode"] in ("whitelist", "blacklist"))
+            fixed["create"] = {k: f[k] for k in ("name", "type", "access_mode", "system_code")}
+            label = f"创建资源 {f['name']} 并按 {code} 核对"
+        require(set(f) == fields)
+    fixed.update(label=label, headers={"X-Tenant-ID": tenant})
+    return [dict(id=kind, description=label, depends_on=[],
+                 source_details={"fixed": fixed, "facts": [{"source": source}]})]
+
+
 def fixed_plan(f):
+    if "scope" in f or "system_code" in f:
+        rows = []
+        if "scope" in f:
+            body = dict(f["scope"], grant_type="allow", rwx_mask=1)
+            rows.append(dict(command="POST /v2/permissions", description=f["label"],
+                             params=dict(headers=f["headers"], body=body)))
+            query = dict(f["scope"], page=1, page_size=20)
+            command, label = "GET /v2/permissions", "核对角色对该资源的授权记录"
+        else:
+            if "create" in f:
+                rows.append(dict(command="POST /v2/resources", description=f["label"],
+                                 params=dict(headers=f["headers"], body=f["create"])))
+            query = dict(system_code=f["system_code"])
+            command, label = "GET /v2/resources", "按系统代码核对资源"
+        rows.append(dict(command=command, description=label, params=dict(headers=f["headers"], query=query)))
+        return rows, [dict(requirement=f["label"], verification_kind="state" if len(rows) == 2 else "query",
+                           steps=list(range(1, len(rows)+1)))]
     if "record_id" in f:
         return (
             [dict(command="DELETE /v2/permissions/{id}", description=f["label"],
