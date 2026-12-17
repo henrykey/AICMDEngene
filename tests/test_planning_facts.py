@@ -584,13 +584,13 @@ async def test_english_default_and_only_missing_contact_requested():
     req = TaskRequest(goal=SOURCE.replace("May", "Mary Ann Smith") + " jo@example.invalid")
     eng = engine_with(f, delta(["Mary Ann Smith", "email", "set", "mary@example.invalid", "mary@example.invalid"]))
     first = await plan(eng, req)
-    assert "mary.ann.smith" in first.question and "Jo " not in first.question
+    assert "Username: mary" in first.question and "mary.ann.smith" not in first.question and "Jo " not in first.question
     req.conversation_history = [
         ConversationMessage(role="assistant", content=first.question),
         ConversationMessage(role="user", content="Mary Ann Smith mary@example.invalid"),
     ]
     result = await plan(eng, req)
-    assert [s.params["username"] for s in result.plan if s.command == MEMBER] == ["mary.ann.smith", "jo"]
+    assert [s.params["username"] for s in result.plan if s.command == MEMBER] == ["mary", "jo"]
 
 
 @pytest.mark.asyncio
@@ -811,6 +811,9 @@ async def test_single_tree_publisher_with_team_and_readbacks(root_type):
     assert result.plan[0].params["path"]["id"] == 1
     creations = [(i, s) for i, s in enumerate(result.plan) if s.command.endswith(".create_org")]
     assert len(creations) == 5
+    for section in ("组织结构", "岗位与任职", "新成员与归属"):
+        assert f"**{section}**\n\n-" in result.assistant_message
+    assert "空缺" in result.assistant_message and "then" not in result.assistant_message
     refs = {"青岚出版社": 1}
     parents = {unit: parent for unit, parent, *_ in f["units"]}
     for i, step in creations:
@@ -1079,3 +1082,116 @@ async def test_changed_parent_choices_never_turn_subsidiary_into_independent():
                                 ConversationMessage(role="user", content="Under North")]
     company_directory(eng, [MANAGER])
     assert not (await plan(eng, req)).plan
+
+
+@pytest.mark.asyncio
+async def test_english_roster_after_configuration_failure_and_chinese_retry():
+    from src.models.models import ConversationMessage
+    f = json.loads(json.dumps(publisher()).replace("May", "Olivia Bennett"))
+    goal = SOURCE.replace("May", "Olivia Bennett")
+    req = TaskRequest(goal=goal, conversationHistory=[
+        ConversationMessage(role="user", content=goal),
+        ConversationMessage(role="user", content="重试一次")])
+    eng = engine_with(dict(f, language="zh"), delta(
+        ["Olivia Bennett", "email", "set", "o@example.invalid", "o@example.invalid"],
+        ["Jo", "email", "set", "j@example.invalid", "j@example.invalid"]))
+    first = await plan(eng, req)
+    assert first.type == "clarification_needed"
+    assert "Olivia Bennett Email: ____ Username: olivia" in first.question.splitlines()
+    assert first.assistant_message == first.question and "用户名" not in first.question
+    req.conversation_history.extend([ConversationMessage(role="assistant", content=first.question),
+        ConversationMessage(role="user", content="Jo j@example.invalid and Olivia Bennett o@example.invalid")])
+    result = await plan(eng, req)
+    assert [s.params["username"] for s in result.plan if s.command == MEMBER] == ["olivia", "jo"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken,expected", [
+    ([], "olivia"), (["Olivia"], "olivia.bennett"),
+    (["OLIVIA", "olivia.bennett", "olivia.bennett1"], "olivia.bennett2")])
+async def test_given_name_first_then_full_name_and_number_in_tenant(taken, expected):
+    eng = engine_with()
+    async def directory(command, params, tenant_id, auth_token):
+        assert tenant_id == 1 and command == "GET /v2/members"
+        rows = [dict(id=i+1, username=name, tenantId=1) for i, name in enumerate(taken)
+                if name.lower().startswith(params["query"]["keyword"])]
+        return dict(data=rows, meta=dict(total=len(rows)))
+    eng.mcp_registry.get_mcp("membership").http_client.execute.side_effect = directory
+    people = [["Olivia Bennett", "", ""], ["Olivia Reed", "", ""], ["Olivia Jones", "oj", ""]]
+    assert await eng._username_defaults(people, 1, "fixture", "en") == {
+        "Olivia Bennett": expected, "Olivia Reed": "olivia.reed", "Olivia Jones": "oj"}
+
+
+@pytest.mark.asyncio
+async def test_generic_english_batch_uses_same_contact_form():
+    batch = {"action": "成员建档", "rows": [["Alex Jones", "", ""], ["Alex Brown", "", ""]]}
+    items = [({"source_details": {"batch": batch}}, [])]
+    result = await engine_with()._plan_each_intent(items, 1, TaskRequest(goal="Add two people"), SKILL, auth_token="fixture")
+    assert "Alex Jones Email: ____ Username: alex" in result["question"].splitlines()
+    assert "Alex Brown Email: ____ Username: alex.brown" in result["question"].splitlines()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_oakwood_contact_prompt_keeps_original_language_and_all_five_suggestions(retry):
+    from pathlib import Path
+    from src.models.models import ConversationMessage
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/publisher_roster_clarification.json").read_text())[1]
+    company = "Oakwood Publishing"
+    ed, sales, rights = "Editorial Department", "Sales and Distribution Department", "Rights and Licensing Department"
+    books, channel = "Children’s Books Team", "Channel Sales Team"
+    editor, seller, director = "Editorial Director", "Director of Sales and Distribution", "Director of Rights and Licensing"
+    lead, manager, proof = "Children’s Books Team Leader", "Channel Sales Manager", "Proofreader"
+    emily, james, olivia, daniel, sophia = fixture["members"]
+    roster = dict(kind="roster", language="en", company=company,
+        units=[[ed, company, "dept", editor], [sales, company, "dept", seller], [rights, company, "dept", director],
+               [books, ed, "team", lead], [channel, sales, "team", manager]],
+        posts=[[editor, ed, "head", [emily]], [seller, sales, "head", [james]], [director, rights, "head", []],
+               [lead, books, "head", [olivia]], [manager, channel, "head", [james]], [proof, ed, "other", [daniel, sophia]]],
+        people=[[emily, "", "", ed, [], [editor]], [james, "", "", sales, [channel], [seller, manager]],
+                [olivia, "", "", books, [], [lead]], [daniel, "", "", ed, [], [proof]], [sophia, "", "", rights, [ed], [proof]]])
+    req = TaskRequest(goal=fixture["goal"])
+    if retry:
+        req.conversation_history = [ConversationMessage(role="user", content=req.goal),
+                                    ConversationMessage(role="user", content="重试一次")]
+    eng = engine_with(roster)
+    result = await plan(eng, req)
+    assert not result.plan and result.type == "clarification_needed"
+    assert result.assistant_message.splitlines() == [
+        "Please fill in the missing email addresses for Oakwood Publishing. You may edit the suggested usernames.",
+        "Emily Carter Email: ____ Username: emily",
+        "James Mitchell Email: ____ Username: james",
+        "Olivia Bennett Email: ____ Username: olivia",
+        "Daniel Foster Email: ____ Username: daniel",
+        "Sophia Parker Email: ____ Username: sophia",
+    ]
+    assert req._planning_facts["kind"] == "roster"
+    eng.command_retriever.retrieve.assert_not_called()
+
+    from src.models.models import ConversationMessage
+    import re
+
+    contacts = {name: f"person{i}@example.invalid" for i, name in enumerate(fixture["members"])}
+    eng._generate_plan_response.side_effect = [json.dumps(delta(*[
+        [name, "email", "set", email, email] for name, email in contacts.items()]))]
+    company_directory(eng, [dict(MANAGER, type="company", name=company)])
+    req.conversation_history = [*(req.conversation_history or []),
+        ConversationMessage(role="assistant", content=result.question),
+        ConversationMessage(role="user", content=", ".join(f"{k} {v}" for k, v in contacts.items()))]
+    ready = await plan(eng, req)
+    assert ready.type == "plan_ready" and len(ready.plan) == 91 and ready.goal_review.covered
+    message = ready.assistant_message
+    assert not re.search(r"[一-龥，。]", message + ready.user_plan.summary + "".join(ready.user_plan.steps)
+                         + "".join(s.description for s in ready.plan)
+                         + "".join(r.requirement for r in ready.goal_review.requirements))
+    assert "\n\n" in message and "then" not in message and len(message) < 1800
+    assert "Oakwood Publishing" in message and "vacant" in message.lower()
+    for section in ("Organization", "Positions and appointments", "New staff and assignments"):
+        assert f"**{section}**\n\n-" in message
+    assert "Children’s Books Team reports to Editorial Department" in message
+    assert "Sophia Parker — primary assignment to Rights and Licensing Department. Also assigned to Editorial Department" in message
+    assert all(name in message for name in fixture["members"])
+    assert len(ready.user_plan.steps) < len(ready.plan)
+    assert ready.plan[2].params["parent_id"] == 1
+    assert all("1" not in s.description for s in ready.plan)

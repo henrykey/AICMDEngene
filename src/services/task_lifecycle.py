@@ -13,7 +13,7 @@ from pymongo.errors import DuplicateKeyError
 from bson import ObjectId
 from src.models.execution import ExecutionRequest, ExecutionResponse
 from src.services.execution_repository import ExecutionRepository, ExecutionRunLost
-from src.services.membership_llm_client import MEMBERSHIP_CHAT_TIMEOUT_SECONDS
+from src.services.membership_llm_client import MEMBERSHIP_CHAT_TIMEOUT_SECONDS, MembershipChatError, detect_language
 from src.services.execution_replanning import repair_snapshot, repaired_plan, automatic_recovery_decision, read_only_command
 
 from src.models.models import ConversationMessage, GoalCoverageReview, PlanStep, TaskPlanResponse, TaskRequest
@@ -268,8 +268,15 @@ class TaskLifecycle:
             if updated.matched_count != 1:
                 raise HTTPException(409, 'Task changed while planning; reload its current state')
         except Exception as error:
-            failure = TaskPlanResponse(type='planning_failed', confidence=0,
-                assistantMessage='暂时无法完成规划，任务已保存。请稍后重试或补充说明。')
+            language = detect_language(record['goal'])
+            if isinstance(error, MembershipChatError):
+                message = error.user_message(language)
+            elif isinstance(error, asyncio.TimeoutError):
+                message = '规划超时，任务已保存。请重试。' if language == 'zh' else 'Planning timed out. Your task was saved. Please retry.'
+            else:
+                message = ('暂时无法完成规划，任务已保存。请稍后重试或补充说明。' if language == 'zh'
+                           else 'Planning failed. Your task was saved. Please retry or add more details.')
+            failure = TaskPlanResponse(type='planning_failed', confidence=0, assistantMessage=message)
             failure_fields = {'recovery': {'action': 'stopped', 'reason': 'planning_failed',
                 'message': failure.assistant_message}} if automatic else {}
             updated = await self.tasks.update_one(dict(self.scope(record['_id'], actor), revision=revision,

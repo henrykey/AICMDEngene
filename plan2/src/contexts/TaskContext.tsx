@@ -233,7 +233,7 @@ export const TaskProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setLastQuestion(null); setCurrentPlan(null); setExecutionId(null); setExecutionStatus(null);
         setIsRestoringTask(true); setTaskReadError('');
         if (!/^[a-f0-9]{32}$/.test(taskId)) {
-            setTaskReadError('任务链接无效，请从我的任务选择。'); setIsRestoringTask(false);
+            setTaskReadError('Invalid task link. Select a task from My tasks.'); setIsRestoringTask(false);
             return false;
         }
         try {
@@ -243,7 +243,7 @@ export const TaskProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             return true;
         } catch (error: any) {
             if (isCurrentTaskView(version)) setTaskReadError([403, 404].includes(error.response?.status)
-                ? '任务不存在或当前身份无法读取。' : '暂时无法读取任务，请重试。');
+                ? 'Task not found or access denied.' : 'Unable to load the task. Please try again.');
             return false;
         } finally {
             if (isCurrentTaskView(version)) setIsRestoringTask(false);
@@ -262,7 +262,7 @@ export const TaskProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             return true;
         } catch (error: any) {
             if (isCurrentTaskView(version)) {
-                setTaskReadError([403, 404].includes(error.response?.status) ? '任务不存在或当前身份无法读取。' : '暂时无法读取任务，请重试。');
+                setTaskReadError([403, 404].includes(error.response?.status) ? 'Task not found or access denied.' : 'Unable to load the task. Please try again.');
                 if ([403, 404].includes(error.response?.status)) setView({ currentPlanResponse: null, conversationHistory: [], canContinueTask: false });
             }
             return false;

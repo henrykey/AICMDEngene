@@ -22,7 +22,7 @@ from src.models.models import (
 )
 from src.models.command_set import CommandSet
 from src.models.command import Command
-from src.services.membership_llm_client import MembershipChatError, membership_llm_client as llm_client
+from src.services.membership_llm_client import MembershipChatError, detect_language as _detect_language, membership_llm_client as llm_client
 from src.services.command_retriever import CommandRetriever
 from src.services.membership_outcomes import describe_effect, positive_id
 from src.services.task_mode_selector import TaskModeSelector
@@ -33,7 +33,7 @@ from src.services.system_command_library import LIBRARY_NAME
 from src.services.membership_directory import DirectoryIncomplete, company_paths, read_directory
 from src.services.membership_batch_planning import (
     check_position_list, valid_batch_shape, ROSTER_TYPES, canonical_rows, MEMBER, CHECK_MEMBER,
-    RosterPlan, MissingBatchInput, SUPERVISOR_READ, SUPERVISOR_WRITE, batch_commands as required_contracts, valid_batch,
+    RosterPlan, roster_summary, MissingBatchInput, SUPERVISOR_READ, SUPERVISOR_WRITE, batch_commands as required_contracts, valid_batch,
     missing_roster_inputs, split_roster_reply, fill_roster_reply, position_owner_supported,
 )
 
@@ -238,18 +238,6 @@ class DateTimeEncoder(JSONEncoder):
         return super().default(o)
 
 
-def _detect_language(text: str) -> str:
-    """Detect if text is primarily Chinese or English.
-
-    Returns 'zh' if Chinese characters dominate, 'en' otherwise.
-    """
-    if not text:
-        return 'en'
-    chinese_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
-    # Consider it Chinese if more than 30% are Chinese characters
-    return 'zh' if chinese_chars > len(text) * 0.3 else 'en'
-
-
 class BilingualMessages:
     """Bilingual message templates for user-facing responses."""
 
@@ -262,9 +250,6 @@ class BilingualMessages:
             'direct_result_default': '我已经直接完成这项请求。',
             'direct_result_debug_hint': '如需查看调用的工具、参数和原始结果，可展开调试详情。',
             'plan_headline': '我会按这个思路处理',
-            'plan_summary_prefix': '我会先',
-            'plan_summary_connector': '，然后',
-            'plan_detail_hint': '执行时默认只展示对你有用的过程和结果，内部步骤会放在调试详情里。',
             'plan_next_action': '确认后即可执行；正式结果会用自然语言返回。',
             'plan_debug_hint': '调试详情会保留具体命令、参数和步骤状态，便于测试。',
             'fallback_headline': '已接收请求',
@@ -280,11 +265,8 @@ class BilingualMessages:
             'direct_result_headline': 'Request completed',
             'direct_result_default': 'I have completed this request directly.',
             'direct_result_debug_hint': 'Expand debug details to view tools called, parameters, and raw results.',
-            'plan_headline': 'I will process this',
-            'plan_summary_prefix': 'I will first',
-            'plan_summary_connector': ', then',
-            'plan_detail_hint': 'By default, only useful process and results are shown; internal steps are in debug details.',
-            'plan_next_action': 'Confirm to execute; results will be returned in natural language.',
+            'plan_headline': 'Proposed plan',
+            'plan_next_action': 'Review the plan and confirm when you are ready to proceed.',
             'plan_debug_hint': 'Debug details retain specific commands, parameters, and step status for testing.',
             'fallback_headline': 'Request received',
             'fallback_summary_prefix': 'I will process this request: ',
@@ -449,6 +431,7 @@ class PlanningEngine:
         steps: Optional[List[PlanStep]] = None,
         question: Optional[str] = None,
         direct_result: Optional[Dict[str, Any]] = None,
+        roster=None,
     ) -> tuple[str, Optional[UserPlanSummary]]:
         normalized_goal = goal.strip()
         # Detect language from goal
@@ -482,17 +465,14 @@ class PlanningEngine:
         natural_steps = [step.description.strip() for step in (steps or []) if step.description.strip()]
         if natural_steps:
             headline = BilingualMessages.get(language, 'plan_headline')
-            if len(natural_steps) == 1:
-                summary = natural_steps[0]
+            if roster:
+                message, summary, natural_steps = roster_summary(*roster, language == 'en')
+            elif len(natural_steps) == 1:
+                message = summary = natural_steps[0]
             else:
-                # Build summary with language-appropriate connectors
-                if language == 'zh':
-                    summary = BilingualMessages.get(language, 'plan_summary_prefix') + natural_steps[0].lstrip("先") + BilingualMessages.get(language, 'plan_summary_connector') + "，再".join(natural_steps[1:])
-                else:
-                    summary = BilingualMessages.get(language, 'plan_summary_prefix') + " " + natural_steps[0].lstrip("先").lstrip("first ").lstrip("First ") + BilingualMessages.get(language, 'plan_summary_connector') + " " + BilingualMessages.get(language, 'plan_summary_connector').join(natural_steps[1:])
-            assistant_lines = [summary]
-            if len(natural_steps) > 1:
-                assistant_lines.append(BilingualMessages.get(language, 'plan_detail_hint'))
+                summary = (f'The plan has {len(natural_steps)} steps.' if language == 'en'
+                           else f'计划共 {len(natural_steps)} 步。')
+                message = '\n\n'.join([summary, *(f'{i}. {step}' for i, step in enumerate(natural_steps, 1))])
             user_plan = UserPlanSummary(
                 headline=headline,
                 summary=summary,
@@ -500,7 +480,7 @@ class PlanningEngine:
                 nextAction=BilingualMessages.get(language, 'plan_next_action'),
                 debugHint=BilingualMessages.get(language, 'plan_debug_hint'),
             )
-            return "\n".join(assistant_lines), user_plan
+            return message, user_plan
 
         fallback = BilingualMessages.get(language, 'fallback_summary_prefix', '') + normalized_goal if normalized_goal else BilingualMessages.get(language, 'fallback_default')
         return fallback, UserPlanSummary(
@@ -1194,7 +1174,7 @@ class PlanningEngine:
         return taken
 
     async def _username_defaults(self, people, tenant_id, auth_token, language):
-        bases = {facts.username_base(name) for name, login, *_ in people if not login}
+        bases = {facts.preferred_username(name) for name, login, *_ in people if not login}
         taken = await self._taken_usernames(bases, tenant_id, auth_token, language)
         return facts.default_usernames(people, taken)
 
@@ -1430,8 +1410,13 @@ class PlanningEngine:
         try:
             saved = request._planning_facts or {}
             f = {k: v for k, v in saved.items() if k not in ('_contacts', '_pending', '_username_retry', '_company_options', '_company_name', '_parent_paths')}
+            turns = request.conversation_history or []
+            reconnect = not saved and bool(turns) and not answer
             if not f or f.get('kind') == 'clarify':
                 content = source
+                if reconnect:
+                    content = json.dumps({'goal': source, 'history': [
+                        {'role': t.role, 'content': t.content} for t in turns]}, ensure_ascii=False)
                 if f:
                     turns = request.conversation_history or []
                     facts.require(answer and len(turns) >= 2 and turns[-2].role == 'assistant'
@@ -1453,6 +1438,13 @@ class PlanningEngine:
                             error = IntentFormatError('facts')
                             error.stage = '提取业务事实'
                             raise error from None
+            # Only resume roster extraction here. Other follow-ups retain their own confirmation rules.
+            if reconnect:
+                if f['kind'] != 'roster':
+                    return None
+                f['language'] = _detect_language(request.goal)
+            if f['kind'] == 'roster' and turns:
+                source = '\n'.join([source, *(t.content for t in turns if t.role == 'user')])
             if f['kind'] == 'revoke_record':
                 sections = _skill_sections(skill)[1]
                 record_id = facts.number(f['record_id'])
@@ -1593,7 +1585,8 @@ class PlanningEngine:
                     objective = await self._prepare_planning_text(original, window, skill=skill)
                     if objective is not original:
                         full_source = (original, window)
-                if use_facts and not structured and not history and not reply:
+                if use_facts and not structured and not reply and (not history or
+                        ('多轮资料' in stages and not request._planning_facts and history[-1].role == 'user')):
                     try:
                         structured = await self._business_facts(objective, skill, tenant_id, None, auth_token)
                     finally:
@@ -1615,11 +1608,15 @@ class PlanningEngine:
                     assistant_message=assistant_message, user_plan=user_plan, resolved_mode=resolved_mode,
                     retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics))
             except IntentCoverageError as error:
-                message = '意图拆分尚未覆盖完整目标，已停止，请检查后重试。'
+                english = _detect_language(request.goal) == 'en'
+                message = ('The proposed tasks do not cover the full request. Please review the goal and retry.'
+                           if english else '意图拆分尚未覆盖完整目标，已停止，请检查后重试。')
                 if isinstance(error, IntentFormatError) and error.stage:
-                    message = f'{error.stage}时模型返回的格式有误，重试一次后仍无法解析，已停止规划。'
+                    message = ('The model response could not be parsed after one retry. Planning stopped.'
+                               if english else f'{error.stage}时模型返回的格式有误，重试一次后仍无法解析，已停止规划。')
                 elif str(error) in ('inconsistent', 'conflicts', 'unsupported', 'incomplete'):
-                    message = '业务意图与原文未能核对一致，已停止规划，请检查原文和补充说明。'
+                    message = ('The extracted tasks could not be verified against the original request. Please review your instructions.'
+                               if english else '业务意图与原文未能核对一致，已停止规划，请检查原文和补充说明。')
                 return TaskPlanResponse(type='planning_failed', confidence=0.0, resolved_mode=resolved_mode,
                     assistant_message=message,
                     retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics))
@@ -1675,7 +1672,8 @@ class PlanningEngine:
                             combined_raw.get(name, {}).get('sourceName') != LIBRARY_NAME
                             or combined_raw[name].get('available') is False for name in required):
                         return TaskPlanResponse(type='planning_failed', confidence=0.0, resolved_mode=resolved_mode,
-                            assistant_message='缺少本次批量操作或独立核验所需的命令合同，已停止规划。')
+                            assistant_message=('Required commands for this task or its verification are unavailable.'
+                                               if _detect_language(request.goal) == 'en' else '缺少本次批量操作或独立核验所需的命令合同，已停止规划。'))
                     batch_commands = [combined_raw[name] for name in required]
                 else:
                     batch_commands = await self._select_retrieved_commands(
@@ -1755,7 +1753,7 @@ class PlanningEngine:
         # 3. AI Planning
         try:
             if intent_batches:
-                plan_data = await self._plan_each_intent(intent_batches, tenant_id, request, skill)
+                plan_data = await self._plan_each_intent(intent_batches, tenant_id, request, skill, auth_token=auth_token)
             elif request._prior_draft:
                 plan_data = await self._repair_draft_plan(request,
                     [PlanStep(**step) for step in request._prior_draft['steps']],
@@ -1820,7 +1818,8 @@ class PlanningEngine:
                 retrieval_diagnostics.update(prompt_candidate_count=len(commands),
                     top_commands=[row['command'] for row in commands[:5]])
                 if intent_batches:
-                    goal_review = await self._review_intent_slices(intent_batches, plan_data['intent_spans'], steps, skill)
+                    goal_review = await self._review_intent_slices(
+                        intent_batches, plan_data['intent_spans'], steps, skill, language=_detect_language(request.goal))
                     coverage_question = goal_review.question
                 else:
                     steps, goal_review, coverage_question = await self._ensure_goal_coverage(
@@ -1828,7 +1827,8 @@ class PlanningEngine:
                 if not goal_review.covered or coverage_question:
                     return TaskPlanResponse(type='clarification_needed' if coverage_question else 'planning_failed',
                         confidence=0, question=coverage_question, goalReview=goal_review,
-                        assistantMessage=coverage_question or '方案暂未覆盖完整目标，已停止，请检查未完成事项后重试。',
+                        assistantMessage=coverage_question or ('The plan does not cover the full goal. Review the missing items and retry.'
+                            if _detect_language(request.goal) == 'en' else '方案暂未覆盖完整目标，已停止，请检查未完成事项后重试。'),
                         resolved_mode=resolved_mode, retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics))
             if intent_batches and steps:
                 contracts = {row['command']: row for row in retrieval_result.get('raw_candidates', [])}
@@ -1846,6 +1846,8 @@ class PlanningEngine:
                 request.goal,
                 steps=steps,
                 question=plan_data.get("question") if not steps else None,
+                roster=(request._planning_facts, structured[0])
+                    if structured and (request._planning_facts or {}).get('kind') == 'roster' else None,
             )
 
             response = TaskPlanResponse(
@@ -1867,6 +1869,9 @@ class PlanningEngine:
 
             return response
 
+        except MembershipChatError:
+            # Format recovery has already run. Preserve the safe cause for the task and UI.
+            raise
         except Exception as error:
             logger.error("Planning failed before producing a valid plan error_type=%s status=%s model_code=%s",
                 type(error).__name__, getattr(error, 'status_code', None),
@@ -1885,7 +1890,8 @@ class PlanningEngine:
                 confidence=0.0,
                 resolved_mode=resolved_mode,
                 retrieval_diagnostics=RetrievalDiagnostics(**retrieval_diagnostics),
-                assistant_message="暂时无法完成规划，任务已保存。请稍后重试或补充说明。",
+                assistant_message=("暂时无法完成规划，任务已保存。请稍后重试或补充说明。" if _detect_language(request.goal) == "zh"
+                                   else "Planning failed. Your task was saved. Please retry or add more details."),
             )
 
     @staticmethod
@@ -2454,7 +2460,7 @@ class PlanningEngine:
             result.append(row)
         return result
 
-    async def _review_intent_slices(self, intent_batches, spans, steps, skill):
+    async def _review_intent_slices(self, intent_batches, spans, steps, skill, language='zh'):
         """Review each intent independently and retain global step numbers for the existing verifier."""
         if len(intent_batches) != len(spans):
             raise ValueError('Intent coverage boundaries are missing')
@@ -2470,7 +2476,7 @@ class PlanningEngine:
         requirements = []
         expected_start = 0
         ancestors, intent_positions, contract_by_command = {}, {}, {}
-        roster = RosterPlan()
+        roster = RosterPlan(language)
         for (intent, contracts), span in zip(intent_batches, spans):
             start, end = span['start'], span['end']
             if start != expected_start or not start < end <= len(steps):
@@ -2636,8 +2642,24 @@ class PlanningEngine:
                           + re.escape(str(value)) + r'(?!\d)', fact['source'], re.I) for fact in evidence):
             return '请提供资源的系统代码或名称，当前查询无法直接使用资源记录编号。'
 
-    async def _plan_each_intent(self, intent_batches, tenant_id, request, skill):
+    async def _plan_each_intent(self, intent_batches, tenant_id, request, skill, auth_token=None):
         """Build a single existing-format plan from ordered, scoped intent drafts."""
+        language = _detect_language(request.goal)
+        if '多轮资料' in _skill_sections(skill)[1]:
+            people = [row for intent, _ in intent_batches
+                      if (batch := intent.get('source_details', {}).get('batch')) and batch['action'] == '成员建档'
+                      for row in batch['rows']]
+            if any(not login or not email for _, login, email in people):
+                try:
+                    defaults = await self._username_defaults(people, tenant_id, auth_token, language)
+                except MissingBatchInput as error:
+                    return {'question': str(error), 'plan': [], 'confidence': 0.0}
+                if any(not email for _, _, email in people):
+                    return {'question': facts.form({'language': language, 'people': people}, defaults),
+                            'plan': [], 'confidence': 0.0}
+                for row in people:
+                    if not row[1]:
+                        row[1] = defaults[row[0]]
         question = missing_roster_inputs(intent_batches)
         if question:
             return {'question': question, 'plan': [], 'confidence': 0.0}
@@ -2648,7 +2670,7 @@ class PlanningEngine:
         searches = set()
         intent_spans = []
         ancestors = {}
-        roster = RosterPlan()
+        roster = RosterPlan(language)
         for intent, commands in intent_batches:
             predecessors = set(intent['depends_on'])
             for parent in intent['depends_on']:
@@ -2668,10 +2690,14 @@ class PlanningEngine:
                     draft, _ = roster.expand(intent, first_index, predecessors)
                 except MissingBatchInput as error:
                     return {'question': str(error), 'plan': [], 'confidence': 0.0}
-                data = {'risk_assessment': {'level': 'high', 'message': '请核对名单、组织和岗位关系后确认。'}}
+                data = {'risk_assessment': {'level': 'high', 'message': (
+                    'Review the people, organizations and positions before confirming.' if language == 'en'
+                    else '请核对名单、组织和岗位关系后确认。')}}
                 if intent.get('check_existing'):
                     data['confidence'] = 1.0
-                    data['risk_assessment']['message'] = '仅适用于查重无匹配。已有对象须停止新建并重拟复用方案，冲突或无权限即停。'
+                    data['risk_assessment']['message'] = (
+                        'Create only missing records. Stop to review existing matches, conflicts or missing permissions.'
+                        if language == 'en' else '仅适用于查重无匹配。已有对象须停止新建并重拟复用方案，冲突或无权限即停。')
             else:
                 data = await self._draft_intent(intent, commands, tenant_id, skill, first_index, prior)
                 if data.get('question'):

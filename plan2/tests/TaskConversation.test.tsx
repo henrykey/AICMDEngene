@@ -39,7 +39,7 @@ test('network retry keeps request identity and clear starts a new task', async (
         .mockResolvedValueOnce({ data: waiting });
     render(<TaskProvider><ChatPanel /></TaskProvider>);
     send('建立成员');
-    await screen.findByText('暂时无法规划任务，请稍后重试。');
+    await screen.findByText('Unable to plan this task. Please try again later.');
     const firstId = post.mock.calls[0][1].requestId;
     send('建立成员');
     await screen.findByText(waiting.question);
@@ -79,11 +79,11 @@ test('a business reply after partial execution stays with the original task', as
 
 
 test.each([
-    [503, '暂时无法规划任务，请稍后重试。'],
-    [409, '任务状态已更新，请刷新后再继续。'],
-    [422, '资料不完整或格式不正确，请补充后重试。'],
-    [403, '当前身份无法执行此操作，请检查登录身份和权限。'],
-    [undefined, '暂时无法规划任务，请稍后重试。'],
+    [503, 'Unable to plan this task. Please try again later.'],
+    [409, 'The task has changed. Refresh its status before continuing.'],
+    [422, 'Some information is missing or invalid. Check your input and try again.'],
+    [403, 'You do not have permission to perform this action. Check your account and permissions.'],
+    [undefined, 'Unable to plan this task. Please try again later.'],
 ])('planning failure %s explains next action without showing provider internals', async (status, expected) => {
     const technical = 'Traceback JSONPath $.steps[0] G51_PRIVATE_PROVIDER_DETAIL';
     post.mockRejectedValue({ message: technical, response: status ? { status, data: { detail: technical } } : undefined });
@@ -99,7 +99,7 @@ test('planning failure restores an editable draft for safe retry', async () => {
     post.mockRejectedValueOnce({ response: { status: 422 } }).mockResolvedValueOnce({ data: waiting });
     render(<TaskProvider><ChatPanel /></TaskProvider>);
     send('建立模拟成员，邮箱待补充');
-    await screen.findByText('资料不完整或格式不正确，请补充后重试。');
+    await screen.findByText('Some information is missing or invalid. Check your input and try again.');
     expect(screen.getByRole('textbox')).toHaveValue('建立模拟成员，邮箱待补充');
     const firstId = post.mock.calls[0][1].requestId;
     fireEvent.click(screen.getByText('Plan', { exact: true }));
@@ -116,9 +116,9 @@ test('copy preserves the original template and multiline reply continues the sam
         .mockResolvedValueOnce({ data: { ...waiting, taskRevision: 2, question: '收到' } });
     render(<TaskProvider><ChatPanel /></TaskProvider>);
     send('建立编制');
-    fireEvent.click(await screen.findByRole('button', { name: '复制文本' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy text' }));
     expect(writeText).toHaveBeenCalledWith(question);
-    await screen.findByText('已复制');
+    await screen.findByText('Copied');
     const reply = question.replace('____', 'b@example.invalid').replace('____', 'a@example.invalid');
     const input = screen.getByRole('textbox');
     fireEvent.change(input, { target: { value: reply } });
@@ -127,4 +127,21 @@ test('copy preserves the original template and multiline reply continues the sam
     fireEvent.click(screen.getByText('Plan'));
     await screen.findByText('收到');
     expect(post.mock.calls[1][1]).toMatchObject({ goal: reply, taskId: waiting.taskId, taskRevision: 1 });
+});
+
+test.each([
+    ['LLM_NOT_CONFIGURED', /No LLM is configured for the Membership Assistant/],
+    ['LLM_CONFIG_INVALID', /configuration is incomplete or invalid/],
+    ['LLM_ACCESS_DENIED', /permission to use the Membership Assistant model/],
+    ['LLM_CONFIG_TIMEOUT', /timed out.*configuration/i],
+    ['LLM_UNREACHABLE', /cannot reach.*model/i],
+    ['LLM_TIMEOUT', /model request timed out/i],
+    ['LLM_PROVIDER_FAILURE', /model provider failed/i],
+] as const)('shows safe English planning error %s and keeps the input', async (code, message) => {
+    post.mockRejectedValueOnce({ response: { status: 503, data: { detail: { code, message: 'PRIVATE' } } } });
+    render(<TaskProvider><ChatPanel /></TaskProvider>);
+    send('Set up a company');
+    await screen.findByText(message);
+    expect(screen.getByRole('textbox')).toHaveValue('Set up a company');
+    expect(screen.queryByText(/PRIVATE/)).not.toBeInTheDocument();
 });

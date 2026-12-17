@@ -375,6 +375,11 @@ def username_base(name):
     return base
 
 
+def preferred_username(name):
+    base = username_base(name)
+    return base if re.search(r"[\u3400-\u9fff]", name) else base.partition(".")[0]
+
+
 def available_username(base, used):
     candidate = base
     suffix = 0
@@ -390,7 +395,9 @@ def default_usernames(people, taken):
     result = {}
     for name, login, *_ in people:
         if not login:
-            login = available_username(username_base(name), used)
+            login = preferred_username(name)
+            if login in used:
+                login = available_username(username_base(name), used)
             used.add(login)
         result[name] = login
     return result

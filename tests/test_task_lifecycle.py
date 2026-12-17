@@ -258,3 +258,40 @@ def test_cancellation_between_plan_save_and_response_read_returns_conflict():
         assert conflict.value.status_code == 409
         assert next(iter(collection.rows.values()))['status'] == 'cancelled'
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('goal,expected', [('Set up a company', 'No LLM'), ('请建立公司', '未配置')])
+async def test_saved_configuration_failure_preserves_reason_and_language(goal, expected):
+    from src.services.membership_llm_client import MembershipChatError
+    service, _ = setup()
+    service.planning_timeout_resolver = AsyncMock(side_effect=MembershipChatError(503, 'LLM_NOT_CONFIGURED'))
+    request = TaskRequest(goal=goal, requestId='f'*32)
+    planner = AsyncMock()
+    with pytest.raises(HTTPException) as caught:
+        await service.plan(request, ACTOR, planner)
+    assert caught.value.detail == {'code': 'LLM_NOT_CONFIGURED'}
+    replay = await service.plan(request, ACTOR, planner)
+    assert expected in replay.assistant_message
+    planner.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_task_endpoint_returns_safe_model_error_before_planner_runs(monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+    from src.routers import tasks
+
+    app = FastAPI()
+    app.mongodb = {'assistant_tasks': Tasks()}
+    app.include_router(tasks.router, prefix='/v1/tasks')
+    app.dependency_overrides[tasks.require_execution_actor] = lambda: ACTOR
+    async def resolve(request):
+        assert request.url.path.endswith('/usage-configs/membership.assistant/resolved')
+        return httpx.Response(200, json={'purpose': 'membership.assistant', 'providers': []})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(resolve))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api:
+        monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: client)
+        response = await api.post('/v1/tasks/', json={'goal': 'Set up the company', 'requestId': 'a'*32})
+    assert response.status_code == 503
+    assert response.json() == {'detail': {'code': 'LLM_NOT_CONFIGURED'}}

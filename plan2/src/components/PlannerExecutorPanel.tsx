@@ -309,7 +309,7 @@ const PlannerExecutorPanel: React.FC = () => {
                 ? [...conversationHistory].reverse().find(msg => msg.role === 'user')?.content || ''
                 : '');
         return /[\u4e00-\u9fff]/.test(goalText);
-    }, [originalGoal, currentPlanResponse?.question, currentPlanResponse?.userPlan?.summary, currentPlanResponse?.user_plan?.summary, conversationHistory]);
+    }, [originalGoal, currentPlanResponse?.taskGoal, currentPlanResponse?.question, currentPlanResponse?.userPlan?.summary, currentPlanResponse?.user_plan?.summary, conversationHistory]);
 
     // Initialize steps from plan response
     useEffect(() => {
@@ -346,7 +346,7 @@ const PlannerExecutorPanel: React.FC = () => {
 
     const executePlan = async () => {
         if (!currentPlanResponse?.taskId || !currentPlanResponse.taskRevision) {
-            throw new Error('请重新规划并确认当前任务后再执行。');
+            throw new Error('Replan and confirm this task before running it.');
         }
         const res = await api.post<ExecutionResponse>('/executions/', {
             taskId: currentPlanResponse.taskId,
@@ -377,7 +377,7 @@ const PlannerExecutorPanel: React.FC = () => {
             pollExecutionDetails(result.execution_id);
         } catch (err: any) {
             if (!viewIsCurrent()) return;
-            setError(taskActionError(err, '暂时无法启动任务，请刷新状态后重试。'));
+            setError(taskActionError(err, 'Unable to start the task. Refresh its status and try again.'));
             setIsExecuting(false);
         }
     };
@@ -414,7 +414,7 @@ const PlannerExecutorPanel: React.FC = () => {
                     return;
                 }
                 setRecoveryMessage(data.status === 'completed' && data.recovery?.action === 'verifying_results'
-                    ? '只读核验已结束，请查看逐项结果。' : data.recovery?.message || '');
+                    ? 'Verification finished. Review the individual results.' : data.recovery?.message || '');
                 if (data.attempts !== undefined) setRunBudget({ attempts: data.attempts, maximum: data.max_attempts ?? 3 });
                 setStepTimeLimit(data.global_timeout ?? null);
                 setRepairTimeLimit(data.repair_timeout_seconds ?? null);
@@ -583,7 +583,7 @@ const PlannerExecutorPanel: React.FC = () => {
             setCurrentPlanResponse(previous => previous ? { ...previous,
                 taskRevision: response.data.revision, taskState: response.data.status } : previous);
         } catch (error: any) {
-            if (generation === pollingGeneration.current && viewIsCurrent()) setError(taskActionError(error, '取消结果待确认，请查看当前任务状态。'));
+            if (generation === pollingGeneration.current && viewIsCurrent()) setError(taskActionError(error, 'Cancellation is unconfirmed. Check the task status.'));
         } finally {
             if (generation === pollingGeneration.current && viewIsCurrent()) setIsCancelling(false);
         }
@@ -602,7 +602,7 @@ const PlannerExecutorPanel: React.FC = () => {
             pollExecutionDetails(executionId);
         } catch (error: any) {
             if (!viewIsCurrent()) return;
-            setError(taskActionError(error, '暂时无法核对执行结果，请稍后重试。'));
+            setError(taskActionError(error, 'Unable to verify the results. Please try again later.'));
             setIsExecuting(false);
         }
     };
@@ -613,7 +613,9 @@ const PlannerExecutorPanel: React.FC = () => {
         setIsRepairing(true);
         setError('');
         try {
-            const guidance = repairGuidance.trim() || '请继续完成未完成的工作；资料不足时请问我。';
+            const guidance = repairGuidance.trim() || (isChinese
+                ? '请继续完成未完成的工作；资料不足时请问我。'
+                : 'Continue the unfinished work and ask me for any missing information.');
             const key = JSON.stringify([currentPlanResponse.taskId, currentPlanResponse.taskRevision, guidance]);
             if (repairRequest.current?.key !== key) {
                 repairRequest.current = { key, id: Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -629,7 +631,7 @@ const PlannerExecutorPanel: React.FC = () => {
             setCurrentPlanResponse(response);
             setConversationHistory(previous => [...previous,
                 { role: 'user', content: guidance },
-                { role: 'assistant', content: response.question || response.assistantMessage || '剩余方案已保存，请确认后继续。' },
+                { role: 'assistant', content: response.question || response.assistantMessage || (isChinese ? '剩余方案已保存，请确认后继续。' : 'The remaining plan is saved. Confirm it to continue.') },
             ]);
             setExecutionId(null);
             setExecutionStatus(null);
@@ -638,7 +640,7 @@ const PlannerExecutorPanel: React.FC = () => {
             setRepairGuidance('');
         } catch (err: any) {
             if (!viewIsCurrent()) return;
-            setError(taskActionError(err, '暂时无法调整方案，请稍后重试。'));
+            setError(taskActionError(err, 'Unable to revise the plan. Please try again later.'));
         } finally {
             if (viewIsCurrent()) setIsRepairing(false);
         }
@@ -661,19 +663,19 @@ const PlannerExecutorPanel: React.FC = () => {
     } : null);
 
     const goalReview = currentPlanResponse?.goalReview;
-    const goalReviewCard = goalReview && <section aria-label="方案目标检查" className="rounded-lg border border-slate-200 bg-white p-4">
-        <h3 className="text-sm font-semibold text-slate-800">方案拟完成的事项</h3>
+    const goalReviewCard = goalReview && <section aria-label="Plan review" className="rounded-lg border border-slate-200 bg-white p-4">
+        <h3 className="text-sm font-semibold text-slate-800">Planned outcomes</h3>
         <p className="mt-2 text-xs text-slate-600">{goalReview.covered
-            ? '请确认这些事项符合你的要求；执行后的实际结果仍需另行核验。'
-            : '当前方案尚未覆盖完整要求，暂不能执行。'}</p>
+            ? 'Confirm that the plan meets your requirements. Results will be verified after execution.'
+            : 'The plan cannot run until all requirements are covered.'}</p>
         <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-700">
             {goalReview.requirements.map((item, index) => <li key={index}>{item.requirement}</li>)}
         </ul>
         {goalReview.missing_requirements.length > 0 && <div className="mt-3 text-sm text-amber-900">
-            <p className="font-medium">尚待补齐</p>
+            <p className="font-medium">Missing requirements</p>
             <ul className="mt-1 list-disc pl-5">{goalReview.missing_requirements.map((item, index) => <li key={index}>{item}</li>)}</ul>
         </div>}
-        {goalReview.unrequested_steps.length > 0 && <p className="mt-3 text-sm text-red-700">方案包含未请求的操作，已停止确认。</p>}
+        {goalReview.unrequested_steps.length > 0 && <p className="mt-3 text-sm text-red-700">Confirmation is blocked because the plan includes unrequested actions.</p>}
     </section>;
 
     const getStatusBgColor = (status?: string) => {
@@ -737,7 +739,7 @@ const PlannerExecutorPanel: React.FC = () => {
                     {/* Render direct result data with expandable lists */}
                     {directResult.data && Object.keys(directResult.data).length > 0 && (
                         <div className="rounded-lg border border-slate-200 bg-white p-4">
-                            <div className="mb-2 text-sm font-semibold text-slate-700">执行结果</div>
+                            <div className="mb-2 text-sm font-semibold text-slate-700">Execution results</div>
                             <ExecutionResultRenderer
                                 data={directResult.data}
                                 resultContent={directResult.content}
@@ -750,8 +752,8 @@ const PlannerExecutorPanel: React.FC = () => {
                             onClick={() => setShowDebugDetails((value) => !value)}
                             className="flex w-full items-center justify-between text-left text-sm font-semibold text-slate-700"
                         >
-                            <span>{isChinese ? '调试详情' : 'Debug Details'}</span>
-                            <span className="text-xs text-slate-500">{showDebugDetails ? (isChinese ? '隐藏' : 'Hide') : (isChinese ? '展开' : 'Expand')}</span>
+                            <span>Debug Details</span>
+                            <span className="text-xs text-slate-500">{showDebugDetails ? 'Hide' : 'Expand'}</span>
                         </button>
                         {showDebugDetails && (
                             <div className="mt-4 space-y-3">
@@ -803,7 +805,7 @@ const PlannerExecutorPanel: React.FC = () => {
 
         return (
             <div className="flex flex-1 flex-col items-center justify-center text-center p-6 text-slate-600">
-                <p className="text-sm">{isChinese ? '在左侧对话中发起任务，这里会显示任务摘要和可展开的调试详情。' : 'Start a task in the conversation on the left; task summaries and expandable debug details will appear here.'}</p>
+                <p className="text-sm">Start a task in the conversation on the left; task summaries and expandable debug details will appear here.</p>
             </div>
         );
     }
@@ -839,14 +841,14 @@ const PlannerExecutorPanel: React.FC = () => {
             )}
 
             {goalReviewCard}
-            {goalOutcome && <section aria-label="逐项目标结果" className="rounded-lg border border-slate-200 bg-white p-4">
-                <h3 className="text-sm font-semibold text-slate-800">逐项结果</h3>
-                {goalOutcome.status === 'unreviewed' && <p className="mt-2 text-sm text-amber-900">尚无经复核的目标清单，暂不能确认任务完成。</p>}
-                {goalOutcome.status === 'pending' && goalOutcome.requirements.length === 0 && <p className="mt-2 text-sm text-amber-900">目标清单尚未完整通过复核，请先查看缺项。</p>}
+            {goalOutcome && <section aria-label="Results by goal" className="rounded-lg border border-slate-200 bg-white p-4">
+                <h3 className="text-sm font-semibold text-slate-800">Individual results</h3>
+                {goalOutcome.status === 'unreviewed' && <p className="mt-2 text-sm text-amber-900">Completion cannot be confirmed until the goals are reviewed.</p>}
+                {goalOutcome.status === 'pending' && goalOutcome.requirements.length === 0 && <p className="mt-2 text-sm text-amber-900">Review missing requirements before confirming completion.</p>}
                 <ul className="mt-3 space-y-2 text-sm">
                     {goalOutcome.requirements.map((item, index) => <li key={index} className="flex justify-between gap-3">
                         <span className="text-slate-700">{item.requirement}</span>
-                        <span className="shrink-0 text-slate-600">{item.status === 'verified' ? '状态已核验' : item.status === 'query_completed' ? '查询已完成' : '待核验'}</span>
+                        <span className="shrink-0 text-slate-600">{item.status === 'verified' ? 'Verified' : item.status === 'query_completed' ? 'Query completed' : 'Pending verification'}</span>
                     </li>)}
                 </ul>
             </section>}
@@ -855,44 +857,44 @@ const PlannerExecutorPanel: React.FC = () => {
             {executionId && (
                 <div className="p-4 bg-blue-50 border border-blue-200 rounded-lg">
                     <div className="text-sm">
-                        <span className="font-medium text-slate-700">{isChinese ? '执行 ID:' : 'Execution ID:'}</span>
+                        <span className="font-medium text-slate-700">Execution ID:</span>
                         <span className="text-blue-600 ml-2 font-mono">{executionId}</span>
                     </div>
                     <div className="text-sm mt-1">
-                        <span className="font-medium text-slate-700">{isChinese ? '状态:' : 'Status:'}</span>
+                        <span className="font-medium text-slate-700">Status:</span>
                         <span className="text-slate-600 ml-2 capitalize">{executionStatus}</span>
                     </div>
                     {runBudget && <div className="mt-1 text-xs text-slate-600">
-                        {isChinese ? '执行尝试' : 'Execution attempts'}: {runBudget.attempts}/{runBudget.maximum}
+                        Execution attempts: {runBudget.attempts}/{runBudget.maximum}
                     </div>}
                     {stepTimeLimit !== null && <div className="mt-1 text-xs text-slate-600">
-                        {isChinese ? '每轮步骤时限' : 'Step time limit per attempt'}: {stepTimeLimit} {isChinese ? '秒' : 'seconds'}
+                        Step time limit per attempt: {stepTimeLimit} seconds
                     </div>}
                     {repairTimeLimit !== null && <div className="mt-1 text-xs text-slate-600">
-                        {isChinese ? '自动改计划时限' : 'Automatic replanning time limit'}: {repairTimeLimit} {isChinese ? '秒' : 'seconds'}
+                        Automatic replanning time limit: {repairTimeLimit} seconds
                     </div>}
                 </div>
             )}
 
             {canReconcile && <button onClick={handleReconcile} disabled={isExecuting}
                 className="rounded-lg border border-blue-300 px-4 py-2 text-sm text-blue-800 disabled:opacity-50">
-                {isChinese ? '核对实际结果并继续' : 'Reconcile actual results and continue'}
+                Reconcile actual results and continue
             </button>}
 
             {/* Execution-level Error Message */}
             {executionError && (
                 <div className="p-4 bg-red-50 border border-red-300 rounded-lg">
-                    <div className="text-sm font-semibold text-red-800 mb-2">执行出现异常</div>
+                    <div className="text-sm font-semibold text-red-800 mb-2">Execution issue</div>
                     <div className="text-sm text-red-700">
-                        系统没有完整完成这次请求。你可以展开调试详情查看技术原因。
+                        The task did not finish. Expand Debug Details to review the cause.
                     </div>
                 </div>
             )}
 
-            {repairBudget && <div className="text-xs text-slate-500">方案调整: {repairBudget.attempts}/{repairBudget.maximum}</div>}
+            {repairBudget && <div className="text-xs text-slate-500">Plan revisions: {repairBudget.attempts}/{repairBudget.maximum}</div>}
             {repairHint?.recoverable && (!repairBudget || repairBudget.attempts < repairBudget.maximum) && (
                 <div className="rounded-lg border border-amber-300 bg-amber-50 p-4">
-                    <div className="text-sm font-semibold text-amber-900">补充资料，继续完成任务</div>
+                    <div className="text-sm font-semibold text-amber-900">Add details to continue</div>
                     <div className="mt-2 text-sm text-slate-700">{repairHint.summary}</div>
                     {repairHint.suggestedAction && (
                         <div className="mt-2 text-xs text-slate-600">
@@ -907,7 +909,7 @@ const PlannerExecutorPanel: React.FC = () => {
                     <textarea
                         value={repairGuidance}
                         onChange={(e) => setRepairGuidance(e.target.value)}
-                        placeholder="例如：使用研发部的王明，分配研发工程师角色。"
+                        placeholder="For example, assign the Engineer role to Alex in Engineering."
                         className="mt-3 min-h-24 w-full rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm text-slate-700 outline-none focus:border-amber-400"
                         disabled={isRepairing}
                     />
@@ -918,7 +920,7 @@ const PlannerExecutorPanel: React.FC = () => {
                             disabled={isRepairing}
                             className="rounded-lg bg-amber-500 px-4 py-2 text-sm font-medium text-white transition hover:bg-amber-600 disabled:opacity-50"
                         >
-                            {isRepairing ? 'Repairing...' : '继续尝试'}
+                            {isRepairing ? 'Repairing...' : 'Try again'}
                         </button>
                     </div>
                 </div>
@@ -939,15 +941,13 @@ const PlannerExecutorPanel: React.FC = () => {
                 >
                     <div>
                         <div className="text-sm font-semibold text-slate-700">
-                            {isChinese ? '调试详情' : 'Debug Details'}
+                            Debug Details
                         </div>
                         <div className="mt-1 text-xs text-slate-500">
-                            {isChinese
-                                ? '这里保留内部规划、检索诊断、步骤状态和技术错误，默认对正式用户隐藏。'
-                                : 'Internal planning, retrieval diagnostics, step status, and technical errors are shown here, hidden from production users by default.'}
+                            Internal planning, retrieval diagnostics, step status, and technical errors are shown here, hidden from production users by default.
                         </div>
                     </div>
-                    <span className="text-xs text-slate-500">{showDebugDetails ? (isChinese ? '隐藏' : 'Hide') : (isChinese ? '展开' : 'Expand')}</span>
+                    <span className="text-xs text-slate-500">{showDebugDetails ? 'Hide' : 'Expand'}</span>
                 </button>
 
                 {showDebugDetails && (
@@ -1066,13 +1066,13 @@ const PlannerExecutorPanel: React.FC = () => {
 
             {recoveryMessage && <div className="text-sm text-slate-700">{recoveryMessage}</div>}
             {cancelRequested && <div className="text-sm text-amber-800">{executionStatus === 'cancelled' || currentPlanResponse?.taskState === 'cancelled'
-                ? '后续操作已停止；已完成结果保留。'
-                : '取消请求已保存；已发出的操作需要完成或核对，已完成结果保留。'}</div>}
+                ? 'Remaining steps stopped. Completed results were kept.'
+                : 'Cancellation requested. In-flight operations still need verification. Completed results were kept.'}</div>}
             {/* Execute Button */}
             <div className="flex gap-2 mt-auto">
                 {isExecuting && <button onClick={handleCancel} disabled={isCancelling || cancelRequested}
                     className="rounded-lg border border-amber-400 px-4 py-3 text-sm text-amber-900 disabled:opacity-50">
-                    {cancelRequested ? '取消已登记' : isCancelling ? '正在登记取消…' : '取消后续操作'}
+                    {cancelRequested ? 'Cancellation requested' : isCancelling ? 'Cancelling…' : 'Cancel remaining steps'}
                 </button>}
                 <button
                     onClick={handleExecuteAll}

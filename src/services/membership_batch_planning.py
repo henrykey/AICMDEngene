@@ -290,8 +290,56 @@ def fill_roster_reply(intents, question, reply):
         row[1:] = values
 
 
+def roster_summary(facts, intent, english):
+    """Summarize verified business relationships without exposing execution references."""
+    company = intent['company']
+    new = intent.get('new_company')
+    if new:
+        parent = new['parent_path']
+        if parent:
+            intro = (f"I’ll set up {new['name']} as a subsidiary of {parent}."
+                     if english else f"将在{parent}下设立子公司{new['name']}。")
+        else:
+            intro = (f"I’ll set up {company} as an independent company."
+                     if english else f"将设立独立公司{company}。")
+    else:
+        intro = (f"Here’s my proposed staffing plan for {company}." if english else f"以下是{company}的机构和人员编制方案。")
+
+    units, positions, people = [], [], []
+    for unit, parent, _, _ in facts['units']:
+        owner = company if parent == facts['company'] else parent
+        units.append(f"{unit} reports to {owner}." if english else f"{unit}隶属于{owner}。")
+    for title, unit, kind, holders in facts['posts']:
+        if english:
+            label = f"{unit} — {title}" + (" (supervisory)" if kind == "head" else "")
+            positions.append(label + " — " + (", ".join(holders) or "vacant"))
+        else:
+            label = f"{unit}的{title}" + ("（主管岗位）" if kind == "head" else "")
+            positions.append(label + "：" + ("、".join(holders) or "空缺"))
+    for name, _, _, primary, extra, _ in facts['people']:
+        if english:
+            line = f"{name} — primary assignment to {primary}"
+            if extra:
+                line += ". Also assigned to " + ", ".join(extra)
+        else:
+            line = f"{name}主要归属{primary}"
+            if extra:
+                line += "，同时归属" + "、".join(extra)
+        people.append(line + ("." if english else "。"))
+    sections = [("Organization" if english else "组织结构", units),
+                ("Positions and appointments" if english else "岗位与任职", positions),
+                ("New staff and assignments" if english else "新成员与归属", people)]
+    checks = ("I’ll check for existing records before creating anything, stop if a match needs review, "
+              "and verify the results after each change." if english else
+              "创建前会先查重，遇到需要确认的匹配项会暂停，每项变更后都会核对结果。")
+    paragraphs = [intro] + [f"**{title}**\n\n" + "\n".join(f"- {line}" for line in lines)
+                            for title, lines in sections] + [checks]
+    return "\n\n".join(paragraphs), intro, units + positions + people + [checks]
+
+
 class RosterPlan:
-    def __init__(self):
+    def __init__(self, language='zh'):
+        self.english = language == 'en'
         self.objects = {}
         self.effects = set()
         self.vacant = set()
@@ -303,6 +351,7 @@ class RosterPlan:
         action = batch['action']
         write = ACTIONS[action]
         draft, requirements = [], []
+        en = self.english
 
         def add(command, description, **params):
             draft.append(dict(command=command, description=description, params=params))
@@ -324,7 +373,7 @@ class RosterPlan:
             number = add(command, label, **params)
             ref = f'$.steps[{number - 1}].response.id'
             read = {'member_id': ref} if command == MEMBER else {'path': {'id': read_id or ref}}
-            check = add(READ[command], '核对' + label, **read)
+            check = add(READ[command], ('Verify the change — ' if en else '核对') + label, **read)
             requirements.append(dict(requirement=label, verification_kind='state', steps=[number, check]))
             return ref
 
@@ -345,75 +394,84 @@ class RosterPlan:
                 if write == ORG and target.isdecimal() and ('root', target) not in self.effects:
                     self.effects.add(('root', target))
                     path = company['parent_path'] if row[2] == '公司' else intent['company']
-                    label = '核对本租户已启用的公司及归属路径 ' + path + '，范围或名称不符即停'
+                    label = (f'Verify that {path} is active and belongs to this tenant. Stop if the path or name differs.'
+                             if en else '核对本租户已启用的公司及归属路径 ' + path + '，范围或名称不符即停')
                     n = add(READ[ORG], label, path={'id':int(target)})
                     requirements.append(dict(requirement=label, verification_kind='query', steps=[n]))
-                label = f'按所属组织核对{name}，仅缺失时创建，已有唯一匹配则停止新建并改为复用，冲突即停'
+                label = (f'Check for {name} in the intended organization. Create only if absent. Stop for review on a match or conflict.'
+                         if en else f'按所属组织核对{name}，仅缺失时创建，已有唯一匹配则停止新建并改为复用，冲突即停')
                 n = add(SEARCH[write], label, search=name)
                 requirements.append(dict(requirement=label, verification_kind='query', steps=[n]))
             if write == ORG:
                 if row[2] == '公司':
                     label = f'在{company["parent_path"]}下设置子公司{name}' if target else f'设置独立公司{name}'
+                    if en:
+                        label = (f'Set up {name} as a subsidiary of {company["parent_path"]}' if target
+                                 else f'Set up {name} as an independent company')
                     params = dict(name=name, type='company')
                     if target:
                         params['parent_id'] = company['parent']
                     ref = pair(ORG, label, params)
                 else:
-                    ref = pair(ORG, f'设置组织{name}，上级为{target}', dict(
+                    owner = intent.get('company') if target.isdecimal() else target
+                    label = (f'Set up {name} under {owner}' if en else f'在{owner}下设置{name}') if owner else (
+                        f'Set up {name}' if en else f'设置组织{name}')
+                    ref = pair(ORG, label, dict(
                         name=name, parent_id=resolve(ORG, target), type={'部门': 'dept', '团队': 'team'}[row[2]]))
             elif write == POSITION:
                 if not target:
-                    raise MissingBatchInput(f'请说明岗位“{name}”属于哪个组织。')
+                    raise MissingBatchInput(f'Which unit does the {name} position belong to?' if en else f'请说明岗位“{name}”属于哪个组织。')
                 org = resolve(ORG, target)
-                ref = pair(POSITION, f'设置{target}的岗位{name}', dict(name=name, org_id=org, is_position=True))
+                ref = pair(POSITION, f'Set up the {name} position in {target}' if en else f'设置{target}的岗位{name}', dict(name=name, org_id=org, is_position=True))
                 if row[2] == '主管':
                     if (SUPERVISOR_WRITE, org) in self.effects:
                         raise ValueError('Conflicting supervisor assignments')
                     self.effects.add((SUPERVISOR_WRITE, org))
-                    pair(SUPERVISOR_WRITE, f'指定{name}为{target}主管岗位',
+                    pair(SUPERVISOR_WRITE, f'Designate {name} as the supervisory position for {target}' if en else f'指定{name}为{target}主管岗位',
                          {'path': {'id': org}, 'body': {'supervisor_role_id': ref}}, org)
             elif write == MEMBER:
                 email = row[2]
                 if not target or not email:
                     raise MissingBatchInput('请补充新成员的用户名和邮箱，并注明各自对应的姓名。')
                 member_create_payload(target, email, full_name=name)
-                for field, value in [('用户名', target), ('邮箱', email)]:
+                for field, value in [('username' if en else '用户名', target), ('email' if en else '邮箱', email)]:
                     identity = (field, value.casefold())
                     if identity in self.effects:
-                        raise MissingBatchInput(f'名单中有重复的{field}，请核对后补充。')
+                        raise MissingBatchInput(f'Please correct the duplicate {field} in the staff list.' if en else f'名单中有重复的{field}，请核对后补充。')
                     self.effects.add(identity)
-                    label = f'核对{name}的{field}是否重复'
+                    label = f"Check whether {name}’s {field} is already in use" if en else f'核对{name}的{field}是否重复'
                     if intent.get('check_existing'):
-                        label += '，重复或身份不明即停'
+                        label += '. Stop on duplicates or ambiguous identities' if en else '，重复或身份不明即停'
                     number = add(CHECK_MEMBER, label, search=value)
                     requirements.append(dict(requirement=label, verification_kind='query', steps=[number]))
-                ref = pair(MEMBER, f'创建成员{name}', dict(username=target, email=email, full_name=name))
+                ref = pair(MEMBER, f'Create a member profile for {name}' if en else f'创建成员{name}', dict(username=target, email=email, full_name=name))
             elif write == ASSIGN:
                 position = resolve(POSITION, target)
                 if (name and position in self.vacant) or (not name and position in self.occupied):
-                    raise MissingBatchInput(f'岗位“{target}”同时要求空缺和任职，请确认。')
+                    raise MissingBatchInput(f'Should the {target} position be vacant or filled?' if en else f'岗位“{target}”同时要求空缺和任职，请确认。')
                 if not name:
                     self.vacant.add(position)
-                    label = f'查询{target}的任职名单，核对空缺'
+                    label = f'Verify that the {target} position is vacant' if en else f'查询{target}的任职名单，核对空缺'
                     number = add(VACANCY, label, path={'id': position})
                     requirements.append(dict(requirement=label, verification_kind='query', steps=[number]))
                 else:
                     self.occupied.add(position)
                     member = resolve(MEMBER, name)
-                    pair(ASSIGN, f'{name}担任{target}', dict(member_id=member, role_id=position), member)
+                    pair(ASSIGN, f'Appoint {name} as {target}' if en else f'{name}担任{target}', dict(member_id=member, role_id=position), member)
                 continue
             else:
                 member = resolve(MEMBER, name)
                 relation = 'primary' if action == '主要归属' else 'secondary'
                 if relation == 'primary':
                     if member in self.primary:
-                        raise MissingBatchInput(f'请确认{name}唯一的主要归属。')
+                        raise MissingBatchInput(f'Which unit is the primary assignment for {name}?' if en else f'请确认{name}唯一的主要归属。')
                     self.primary.add(member)
-                pair(AFFILIATE, f'{name}的{action}为{target}', {
+                label = f'Set {target} as the {relation} assignment for {name}' if en else f'{name}的{action}为{target}'
+                pair(AFFILIATE, label, {
                     'path': {'id': member}, 'body': {'org_id': resolve(ORG, target), 'relation_type': relation}}, member)
                 continue
             key = (write, name.removesuffix('岗位') if write == POSITION and not intent.get('exact_titles') else name)
             if key in self.objects:
-                raise MissingBatchInput(f'存在容易混淆的岗位名称“{name}”，请确认。')
+                raise MissingBatchInput(f'Please clarify the ambiguous position name “{name}”.' if en else f'存在容易混淆的岗位名称“{name}”，请确认。')
             self.objects[key] = intent['id'], ref
         return draft, requirements

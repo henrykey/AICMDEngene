@@ -131,3 +131,43 @@ async def test_assistant_model_and_budget_use_only_its_independent_purpose(monke
     assert requests[0].url.path == '/v2/llm/usage-configs/membership.assistant/resolved'
     assert json.loads(requests[1].content)['purpose'] == 'membership.assistant'
     assert requests[1].extensions['timeout']['read'] == 72
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome,status,code', [
+    ([], 503, 'LLM_NOT_CONFIGURED'),
+    (None, 503, 'LLM_CONFIG_INVALID'),
+    (httpx.ConnectError('private'), 503, 'LLM_CONFIG_UNREACHABLE'),
+    (httpx.ReadTimeout('private'), 504, 'LLM_CONFIG_TIMEOUT'),
+])
+async def test_model_configuration_errors_are_distinct(outcome, status, code):
+    def resolve(request):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx.Response(200, json={'purpose': 'membership.assistant', 'providers': outcome})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(resolve))
+    with patch('src.services.membership_llm_client.httpx.AsyncClient', return_value=client), pytest.raises(HTTPException) as caught:
+        await MembershipLLMClient().timeout_seconds(1, 2, 'secret')
+    assert caught.value.status_code == status
+    assert caught.value.detail == {'code': code}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome,code', [
+    (httpx.ConnectError('private'), 'LLM_UNREACHABLE'),
+    (httpx.ReadTimeout('private'), 'LLM_TIMEOUT'),
+    (httpx.Response(503, json={'code': 'LLM_NOT_CONFIGURED', 'message': 'private'}), 'LLM_NOT_CONFIGURED'),
+    (httpx.Response(502, json={'code': 'LLM_PROVIDER_FAILURE', 'message': 'private'}), 'LLM_PROVIDER_FAILURE'),
+])
+async def test_model_call_errors_only_expose_known_codes(outcome, code):
+    def complete(request):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    adapter = MembershipLLMClient()
+    original = httpx.AsyncClient
+    with patch('src.services.membership_llm_client.httpx.AsyncClient',
+               side_effect=lambda **kw: original(transport=configured_transport(complete), **kw)):
+        with adapter.request_scope(1, 2, 'secret'), pytest.raises(HTTPException) as caught:
+            await adapter.generate_response([], response_format={'type': 'json_object'})
+    assert caught.value.detail == {'code': code}

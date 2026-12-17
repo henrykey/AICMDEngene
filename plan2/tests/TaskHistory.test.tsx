@@ -31,8 +31,8 @@ afterEach(() => jest.useRealTimers());
 test('opening an owned saved plan restores the view and URL without executing it', async () => {
     post.mockResolvedValue({ data: { items: [row()], nextCursor: null } });
     get.mockResolvedValue({ data: saved() });
-    app(); fireEvent.click(screen.getByText('我的任务', { exact: true }));
-    fireEvent.click(await screen.findByRole('button', { name: '打开任务：研发部建立成员' }));
+    app(); fireEvent.click(screen.getByText('My tasks', { exact: true }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open task: 研发部建立成员' }));
     await waitFor(() => expect(screen.getByText('Execute All', { exact: true })).toBeEnabled());
     expect(screen.getByTestId('location').textContent).toContain(`task=${A}`);
     expect(screen.queryByText('internal-system-history')).not.toBeInTheDocument();
@@ -58,21 +58,21 @@ test('literal search and load more use request bodies and deduplicate rows', asy
     post.mockResolvedValueOnce({ data: { items: [row()], nextCursor: 'next' } })
         .mockResolvedValueOnce({ data: { items: [row(), row(B)], nextCursor: null } })
         .mockResolvedValueOnce({ data: { items: [], nextCursor: null } });
-    app(); fireEvent.click(screen.getByText('我的任务', { exact: true }));
-    fireEvent.click(await screen.findByText('加载更多'));
-    await screen.findByRole('button', { name: '打开任务：市场部建立成员' });
-    expect(screen.getAllByRole('button', { name: /^打开任务：/ })).toHaveLength(2);
-    fireEvent.change(screen.getByLabelText('搜索我的任务'), { target: { value: '.*' } });
-    fireEvent.click(screen.getByText('搜索', { exact: true }));
-    await screen.findByText('没有找到匹配的任务。');
+    app(); fireEvent.click(screen.getByText('My tasks', { exact: true }));
+    fireEvent.click(await screen.findByText('Load more'));
+    await screen.findByRole('button', { name: 'Open task: 市场部建立成员' });
+    expect(screen.getAllByRole('button', { name: /^Open task: / })).toHaveLength(2);
+    fireEvent.change(screen.getByLabelText('Search my tasks'), { target: { value: '.*' } });
+    fireEvent.click(screen.getByText('Search', { exact: true }));
+    await screen.findByText('No matching tasks found.');
     expect(post).toHaveBeenLastCalledWith('/tasks/search', { query: '.*', limit: 20 });
     expect(screen.getByTestId('location').textContent).not.toContain('.*');
 });
 
 test('new task invalidates a pending bookmark load', async () => {
     let resolve: any; get.mockReturnValue(new Promise(done => { resolve = done; }));
-    app(`/?task=${A}`); await screen.findByText('读取任务中…');
-    fireEvent.click(screen.getByText('新任务', { exact: true }));
+    app(`/?task=${A}`); await screen.findByText('Loading task…');
+    fireEvent.click(screen.getByText('New task', { exact: true }));
     await act(async () => { resolve({ data: saved() }); });
     expect(screen.queryByText('Execute All', { exact: true })).not.toBeInTheDocument();
     expect(screen.queryByText('研发部建立成员', { exact: true })).not.toBeInTheDocument();
@@ -87,8 +87,8 @@ test('late planning reply cannot replace a subsequently restored task', async ()
     get.mockResolvedValue({ data: saved(B, 'waiting_user') });
     app(); fireEvent.change(screen.getByPlaceholderText('Describe your task...'), { target: { value: '建立旧成员' } });
     fireEvent.click(screen.getByText('Plan', { exact: true }));
-    fireEvent.click(screen.getByText('我的任务', { exact: true }));
-    fireEvent.click(await screen.findByRole('button', { name: '打开任务：市场部建立成员' }));
+    fireEvent.click(screen.getByText('My tasks', { exact: true }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open task: 市场部建立成员' }));
     await screen.findByText('成员邮箱是什么？');
     await act(async () => { resolvePlan({ data: { ...saved().planResponse, assistantMessage: 'old-response-must-not-appear' } }); });
     expect(screen.queryByText('old-response-must-not-appear')).not.toBeInTheDocument();
@@ -97,12 +97,12 @@ test('late planning reply cannot replace a subsequently restored task', async ()
 
 test('inaccessible bookmark shows a safe error and clears the active view', async () => {
     get.mockRejectedValue({ response: { status: 404 } });
-    app(`/?task=${A}`); await screen.findByText('任务不存在或当前身份无法读取。');
+    app(`/?task=${A}`); await screen.findByText('Task not found or access denied.');
     expect(screen.queryByText('Execute All', { exact: true })).not.toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText('Describe your task...'), { target: { value: '继续' } });
     expect(screen.getByText('Plan', { exact: true })).toBeDisabled();
-    fireEvent.click(screen.getByText('新任务', { exact: true }));
-    expect(screen.queryByText('任务不存在或当前身份无法读取。')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('New task', { exact: true }));
+    expect(screen.queryByText('Task not found or access denied.')).not.toBeInTheDocument();
     expect(post).not.toHaveBeenCalled();
 });
 
@@ -114,10 +114,10 @@ test('interrupted planning is explicitly recovered with its current version', as
         assistantMessage: '上次规划中断，请补充资料或重试。' };
     get.mockResolvedValueOnce({ data: initial }).mockResolvedValueOnce({ data: recovered });
     post.mockResolvedValue({ data: {} });
-    app(`/?task=${A}`); fireEvent.click(await screen.findByText('继续恢复', { exact: true }));
+    app(`/?task=${A}`); fireEvent.click(await screen.findByText('Resume task', { exact: true }));
     await screen.findByText('上次规划中断，请补充资料或重试。');
     expect(post).toHaveBeenCalledWith(`/tasks/${A}/continue`, { revision: 3 });
-    expect(screen.queryByText('继续恢复', { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByText('Resume task', { exact: true })).not.toBeInTheDocument();
 });
 
 
@@ -126,15 +126,15 @@ test('list error can be retried and an obsolete list response is ignored', async
     post.mockRejectedValueOnce(new Error('offline'))
         .mockImplementationOnce(() => new Promise(done => { resolveOld = done; }))
         .mockResolvedValueOnce({ data: { items: [row(B)], nextCursor: null } });
-    app(); fireEvent.click(screen.getByText('我的任务', { exact: true }));
-    await screen.findByText('暂时无法读取我的任务，请重试。');
-    fireEvent.click(screen.getByText('刷新列表', { exact: true }));
-    expect(screen.getByText('搜索', { exact: true })).toBeDisabled();
-    fireEvent.click(screen.getByText('我的任务', { exact: true }));
-    fireEvent.click(screen.getByText('我的任务', { exact: true }));
-    await screen.findByRole('button', { name: '打开任务：市场部建立成员' });
+    app(); fireEvent.click(screen.getByText('My tasks', { exact: true }));
+    await screen.findByText('Unable to load your tasks. Please try again.');
+    fireEvent.click(screen.getByText('Refresh list', { exact: true }));
+    expect(screen.getByText('Search', { exact: true })).toBeDisabled();
+    fireEvent.click(screen.getByText('My tasks', { exact: true }));
+    fireEvent.click(screen.getByText('My tasks', { exact: true }));
+    await screen.findByRole('button', { name: 'Open task: 市场部建立成员' });
     await act(async () => { resolveOld({ data: { items: [row()], nextCursor: null } }); });
-    expect(screen.queryByRole('button', { name: '打开任务：研发部建立成员' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Open task: 研发部建立成员' })).not.toBeInTheDocument();
 });
 
 test('completed task loads execution results and never starts another execution', async () => {
@@ -161,8 +161,8 @@ test('a late poll from another task cannot request recovery or replace the new v
     post.mockResolvedValue({ data: { items: [row(B)], nextCursor: null } });
     app(`/?task=${A}`); await act(async () => {});
     await act(async () => { jest.advanceTimersByTime(2000); });
-    fireEvent.click(screen.getByText('我的任务', { exact: true }));
-    fireEvent.click(await screen.findByRole('button', { name: '打开任务：市场部建立成员' }));
+    fireEvent.click(screen.getByText('My tasks', { exact: true }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open task: 市场部建立成员' }));
     await screen.findByText('成员邮箱是什么？');
     await act(async () => { resolvePoll({ data: { execution_id: 'old', status: 'running', steps: [], can_resume: true } }); });
     expect(post.mock.calls.every(([path]) => path === '/tasks/search')).toBe(true);
@@ -178,7 +178,7 @@ test('read-only reverification submits the owned task version and never confirms
         execution_id: 'finished', status: 'completed', steps: [], task_id: A, task_state: 'completed', current_task_revision: 3 } }));
     post.mockResolvedValue({ data: {} });
     app(`/?task=${A}`);
-    fireEvent.click(await screen.findByText('只读重新核验', { exact: true }));
+    fireEvent.click(await screen.findByText('Verify results', { exact: true }));
     await waitFor(() => expect(post).toHaveBeenCalledWith(`/tasks/${A}/verify`, { revision: 3 }));
     expect(post.mock.calls.every(call => call[0] !== '/executions/')).toBe(true);
 });

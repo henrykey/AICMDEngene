@@ -20,7 +20,6 @@ function normalizeToolTextAsMarkdown(content: string): string {
 
 function TemplateCopy({ text }: { text: string }) {
     const [state, setState] = useState<'ready' | 'copied' | 'manual'>('ready');
-    const english = /^Please /i.test(text);
     const copy = async () => {
         try {
             await navigator.clipboard.writeText(text);
@@ -31,15 +30,13 @@ function TemplateCopy({ text }: { text: string }) {
     };
     return (
         <div className="mt-3 space-y-2">
-            <p className="text-sm">{english
-                ? 'Copy the text, fill in the blanks, then paste it below and click Plan.'
-                : '复制后填好空白，粘贴到下方，点击 Plan 继续。'}</p>
+            <p className="text-sm">Copy the text, fill in the blanks, then paste it below and click Plan.</p>
             <button type="button" onClick={copy} className="rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-blue-700">
-                {state === 'copied' ? (english ? 'Copied' : '已复制') : (english ? 'Copy text' : '复制文本')}
+                {state === 'copied' ? 'Copied' : 'Copy text'}
             </button>
             {state === 'manual' && (
                 <label className="block">
-                    {english ? 'Select and copy the template manually' : '请选中下方文本手动复制'}
+                    Select and copy the template manually
                     <textarea readOnly rows={5} value={text} onFocus={e => e.target.select()}
                         className="block w-full rounded border p-2 font-mono text-sm" />
                 </label>
@@ -159,7 +156,7 @@ const ChatPanel: React.FC = () => {
             setConversationHistory(
                 conversationHistory.filter((msg) => msg.content !== '__LOADING__')
             );
-            setError(taskActionError(err, '暂时无法规划任务，请稍后重试。'));
+            setError(taskActionError(err, 'Unable to plan this task. Please try again later.'));
         } finally {
             if (isCurrentTaskView(version)) setIsLoading(false);
         }
@@ -188,7 +185,7 @@ const ChatPanel: React.FC = () => {
                 {conversationHistory.map((msg, idx) => (
                     <div
                         key={idx}
-                        className={`max-w-[85%] p-3 rounded-lg text-sm leading-relaxed shadow-sm overflow-auto ${msg.role === 'user'
+                        className={`max-w-[85%] shrink-0 p-3 rounded-lg text-sm leading-relaxed shadow-sm overflow-x-auto ${msg.role === 'user'
                             ? 'ml-auto rounded-br-none bg-blue-500 text-white'
                             : 'rounded-bl-none bg-slate-100 text-slate-800'
                             }`}

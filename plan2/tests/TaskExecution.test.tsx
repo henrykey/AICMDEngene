@@ -66,9 +66,9 @@ test('safe recovery keeps polling through a concurrent resume and displays budge
     expect(screen.getByText('Executing...', { exact: true })).toBeDisabled();
     await act(async () => { jest.advanceTimersByTime(2000); });
     await screen.findByText('步骤已执行，目标待核验');
-    expect(screen.getByText(/执行尝试: 2\/3/)).toBeInTheDocument();
-    expect(screen.getByText('每轮步骤时限: 45 秒')).toBeInTheDocument();
-    expect(screen.getByText('自动改计划时限: 120 秒')).toBeInTheDocument();
+    expect(screen.getByText(/Execution attempts: 2\/3/)).toBeInTheDocument();
+    expect(screen.getByText('Step time limit per attempt: 45 seconds')).toBeInTheDocument();
+    expect(screen.getByText('Automatic replanning time limit: 120 seconds')).toBeInTheDocument();
     expect(jest.getTimerCount()).toBe(0);
     jest.useRealTimers();
 });
@@ -99,12 +99,12 @@ test('unknown outcome can be reconciled without submitting the create plan again
     render(<PlannerExecutorPanel />);
     await act(async () => { fireEvent.click(screen.getByText('Execute All', { exact: true })); });
     await act(async () => { jest.advanceTimersByTime(2000); });
-    await act(async () => { fireEvent.click(screen.getByText('核对实际结果并继续', { exact: true })); });
+    await act(async () => { fireEvent.click(screen.getByText('Reconcile actual results and continue', { exact: true })); });
     expect(post).toHaveBeenLastCalledWith('/executions/e/reconcile');
     await act(async () => { jest.advanceTimersByTime(2000); });
     await screen.findByText('结果已核验');
     expect(post.mock.calls.filter(([url]) => url === '/executions/')).toHaveLength(1);
-    expect(screen.queryByText('核对实际结果并继续')).not.toBeInTheDocument();
+    expect(screen.queryByText('Reconcile actual results and continue')).not.toBeInTheDocument();
     expect(jest.getTimerCount()).toBe(0);
     jest.useRealTimers();
 });
@@ -129,9 +129,9 @@ test('business repair uses the current persisted task and never automatically ex
     response = setter.mock.calls[setter.mock.calls.length - 1][0](task);
     expect(response).toMatchObject({ taskRevision: 3, taskState: 'partial' });
     view.rerender(<PlannerExecutorPanel />);
-    fireEvent.change(screen.getByPlaceholderText('例如：使用研发部的王明，分配研发工程师角色。'),
+    fireEvent.change(screen.getByPlaceholderText('For example, assign the Engineer role to Alex in Engineering.'),
         { target: { value: '使用深圳研发部' } });
-    await act(async () => { fireEvent.click(screen.getByText('继续尝试', { exact: true })); });
+    await act(async () => { fireEvent.click(screen.getByText('Try again', { exact: true })); });
     expect(post.mock.calls[1]).toEqual(['/tasks/', expect.objectContaining({ taskId: task.taskId,
         taskRevision: 3, goal: '使用深圳研发部', requestId: expect.stringMatching(/^[a-f0-9]{32}$/) })]);
     expect(setter).toHaveBeenLastCalledWith(expect.objectContaining({ taskState: 'waiting_user', question: '请选择具体部门' }));
@@ -159,11 +159,11 @@ test('running cancellation uses the reserved task version and keeps polling unti
         userSummary: { headline: '后续操作已取消', summary: '已完成操作保留', statusLabel: 'cancelled', detailLines: [] } } });
     render(<actual.TaskProvider><Seed /></actual.TaskProvider>);
     await act(async () => { fireEvent.click(screen.getByText('Execute All', { exact: true })); });
-    fireEvent.click(screen.getByText('取消后续操作', { exact: true }));
+    fireEvent.click(screen.getByText('Cancel remaining steps', { exact: true }));
     expect(post).toHaveBeenLastCalledWith(`/tasks/${task.taskId}/cancel`, { revision: 3 });
-    expect(screen.getByText('正在登记取消…', { exact: true })).toBeDisabled();
+    expect(screen.getByText('Cancelling…', { exact: true })).toBeDisabled();
     await act(async () => { resolveCancel({ data: { status: 'cancelling', revision: 4 } }); });
-    expect(screen.getByText('取消已登记', { exact: true })).toBeDisabled();
+    expect(screen.getByText('Cancellation requested', { exact: true })).toBeDisabled();
     expect(jest.getTimerCount()).toBe(1);
     await act(async () => { jest.advanceTimersByTime(2000); });
     await screen.findByText('后续操作已取消', { exact: true });
@@ -254,9 +254,9 @@ test('goal checklist shows proposal requirements without claiming actual complet
     context({ ...task, goalReview: { covered: true, requirements: [{ requirement: '创建 Alice 并分配工程师角色', steps: [1] }],
         missing_requirements: [], unrequested_steps: [] } });
     render(<PlannerExecutorPanel />);
-    await screen.findByText('方案拟完成的事项');
+    await screen.findByText('Planned outcomes');
     expect(screen.getByText('创建 Alice 并分配工程师角色')).toBeInTheDocument();
-    expect(screen.getByText('请确认这些事项符合你的要求；执行后的实际结果仍需另行核验。')).toBeInTheDocument();
+    expect(screen.getByText('Confirm that the plan meets your requirements. Results will be verified after execution.')).toBeInTheDocument();
     expect(post).not.toHaveBeenCalled();
 });
 
@@ -266,7 +266,7 @@ test('failed goal review displays missing work without an executable draft', asy
         goalReview: { covered: false, requirements: [{ requirement: '创建成员并授权', steps: [] }],
             missing_requirements: ['分配工程师角色'], unrequested_steps: [] } });
     render(<PlannerExecutorPanel />);
-    await screen.findByText('尚待补齐');
+    await screen.findByText('Missing requirements');
     expect(screen.getByText('分配工程师角色')).toBeInTheDocument();
     expect(screen.queryByText('Execute All', { exact: true })).not.toBeInTheDocument();
     expect(post).not.toHaveBeenCalled();
@@ -278,13 +278,13 @@ test('negative review blocks confirmation even if an inconsistent response inclu
         missing_requirements: ['授权'], unrequested_steps: [1] } });
     render(<PlannerExecutorPanel />);
     await waitFor(() => expect(screen.getByText('Execute All', { exact: true })).toBeDisabled());
-    expect(screen.getByText('方案包含未请求的操作，已停止确认。')).toBeInTheDocument();
+    expect(screen.getByText('Confirmation is blocked because the plan includes unrequested actions.')).toBeInTheDocument();
     expect(post).not.toHaveBeenCalled();
 });
 
 
 test.each([
-    ['verified', '状态已核验'], ['query_completed', '查询已完成'], ['pending', '待核验'],
+    ['verified', 'Verified'], ['query_completed', 'Query completed'], ['pending', 'Pending verification'],
 ])('individual goal evidence shows %s distinctly', async (status, label) => {
     jest.useFakeTimers();
     post.mockResolvedValue({ data: { execution_id: 'goal-evidence', status: 'running' } });
@@ -295,7 +295,7 @@ test.each([
     fireEvent.click(screen.getByText('Execute All', { exact: true }));
     await act(async () => {});
     await act(async () => { jest.advanceTimersByTime(2000); });
-    await screen.findByText('逐项结果');
+    await screen.findByText('Individual results');
     expect(screen.getByText('成员及授权的实际要求')).toBeInTheDocument();
     expect(screen.getByText(label, { exact: true })).toBeInTheDocument();
     expect(post).toHaveBeenCalledTimes(1);
@@ -312,7 +312,7 @@ test('an incomplete review with no approved result rows explains what is pending
     fireEvent.click(screen.getByText('Execute All', { exact: true }));
     await act(async () => {});
     await act(async () => { jest.advanceTimersByTime(2000); });
-    await screen.findByText('目标清单尚未完整通过复核，请先查看缺项。');
+    await screen.findByText('Review missing requirements before confirming completion.');
     expect(post).toHaveBeenCalledTimes(1);
     jest.useRealTimers();
 });
@@ -354,7 +354,7 @@ test('failed start asks to refresh state without exposing raw transport errors',
     post.mockRejectedValue({ message: technical, response: { status: 503, data: { error_message: technical } } });
     render(<PlannerExecutorPanel />);
     fireEvent.click(screen.getByText('Execute All', { exact: true }));
-    await screen.findByText('暂时无法启动任务，请刷新状态后重试。');
+    await screen.findByText('Unable to start the task. Refresh its status and try again.');
     expect(screen.queryByText(technical)).not.toBeInTheDocument();
     expect(post).toHaveBeenCalledTimes(1);
 });
