@@ -46,14 +46,17 @@ def company_paths(rows, tenant_id, company, scope):
             raise DirectoryIncomplete('Invalid organization identity')
         by_id[key] = row
     manager = by_id.get(tenant_id)
-    if not manager or manager['type'] not in ('tenant', 'container') or manager['parentId'] is not None:
+    if not manager or manager['type'] not in ('tenant', 'company', 'container') or manager['parentId'] is not None:
         raise DirectoryIncomplete('Unknown tree mode')
     if manager['active'] is not True or manager.get('status') == 'inactive':
         return [], ['inactive']
 
     options, issues = [], []
     for target in rows:
-        if target['name'] != company:
+        if company is None:
+            if target['type'] not in ('company', 'tenant'):
+                continue
+        elif target['name'] != company:
             continue
         node, seen, path = target, set(), []
         while node and node['id'] not in seen:

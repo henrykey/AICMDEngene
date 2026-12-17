@@ -90,3 +90,10 @@ def test_planner_similarity_never_rewrites_create_or_downstream_identity():
 def test_planner_chinese_name_identity_is_preserved():
     planner = object.__new__(PlanningEngine)
     assert planner._org_name_semantic_key('财务部') != planner._org_name_semantic_key('研发部')
+
+
+async def test_first_company_has_explicit_null_parent(server):
+    server.http_client.execute.side_effect = [page([dict(ROOT, type="container", isTenant=True)]), {'id': 19}]
+    result = await server.execute_tool('create_org', name='出版社', type='company', auth_token='caller', tenant_id=7)
+    assert not result.is_error
+    assert server.http_client.execute.await_args.kwargs['params']['body']['parentId'] is None

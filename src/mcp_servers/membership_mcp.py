@@ -3259,7 +3259,7 @@ class MembershipMCPServer(BaseMCPServer):
             if not force_create and any(self._org_name_similarity(name, str(org.get('name', ''))) >= 0.75 for org in same_parent):
                 raise ValueError("同一上级下有名称相近的组织，请确认复用现有组织还是新建。")
             payload = {'name': name, 'type': inferred_type, 'isTemporary': is_temporary}
-            if parent_id is not None:
+            if parent_id is not None or inferred_type == 'company':
                 payload['parentId'] = parent_id
             if description is not None:
                 payload['description'] = description

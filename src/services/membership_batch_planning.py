@@ -56,7 +56,7 @@ def canonical_rows(action, rows):
     return ordered
 
 
-def valid_batch_shape(batch):
+def valid_batch_shape(batch, *, unbound_company=False):
     if not isinstance(batch, dict) or set(batch) != {'action', 'rows'}:
         return False
     action, rows = batch['action'], batch['rows']
@@ -67,7 +67,8 @@ def valid_batch_shape(batch):
         if not isinstance(row, list) or len(row) != width or any(
                 not isinstance(value, str) or value != value.strip() for value in row):
             return False
-        if (not row[0] and action != '任职') or (not row[1] and action not in ('成员建档', '岗位设置')):
+        if (not row[0] and action != '任职') or (not row[1] and action not in ('成员建档', '岗位设置')
+                and not (unbound_company and action == '组织设置')):
             return False
         if action == '岗位设置' and row[2] not in ('主管', '非主管', '未说明', '普通'):
             return False
@@ -168,6 +169,8 @@ def missing_roster_inputs(intent_batches):
         if not batch:
             continue
         operation = ACTIONS[batch['action']]
+        if operation == ORG and intent.get('new_company'):
+            orgs.add(intent['new_company']['name'])
         for row in batch['rows']:
             name, target = row[:2]
             if operation == MEMBER and (not target or not row[2]):
@@ -325,7 +328,11 @@ class RosterPlan:
             requirements.append(dict(requirement=label, verification_kind='state', steps=[number, check]))
             return ref
 
-        for row in batch['rows']:
+        rows = batch['rows']
+        if write == ORG and intent.get('new_company'):
+            company = intent['new_company']
+            rows = [[company['name'], str(company['parent'] or ''), '公司'], *rows]
+        for row in rows:
             name, target = row[:2]
             if write == ASSIGN and not intent.get('exact_titles'):
                 # Resolve suffix variants only among this proposal's own position definitions.
@@ -337,15 +344,23 @@ class RosterPlan:
             if intent.get('check_existing') and write in SEARCH:
                 if write == ORG and target.isdecimal() and ('root', target) not in self.effects:
                     self.effects.add(('root', target))
-                    label = '核对本租户已启用的公司及归属路径 ' + intent['company'] + '，范围或名称不符即停'
+                    path = company['parent_path'] if row[2] == '公司' else intent['company']
+                    label = '核对本租户已启用的公司及归属路径 ' + path + '，范围或名称不符即停'
                     n = add(READ[ORG], label, path={'id':int(target)})
                     requirements.append(dict(requirement=label, verification_kind='query', steps=[n]))
                 label = f'按所属组织核对{name}，仅缺失时创建，已有唯一匹配则停止新建并改为复用，冲突即停'
                 n = add(SEARCH[write], label, search=name)
                 requirements.append(dict(requirement=label, verification_kind='query', steps=[n]))
             if write == ORG:
-                ref = pair(ORG, f'设置组织{name}，上级为{target}', dict(
-                    name=name, parent_id=resolve(ORG, target), type={'部门': 'dept', '团队': 'team'}[row[2]]))
+                if row[2] == '公司':
+                    label = f'在{company["parent_path"]}下设置子公司{name}' if target else f'设置独立公司{name}'
+                    params = dict(name=name, type='company')
+                    if target:
+                        params['parent_id'] = company['parent']
+                    ref = pair(ORG, label, params)
+                else:
+                    ref = pair(ORG, f'设置组织{name}，上级为{target}', dict(
+                        name=name, parent_id=resolve(ORG, target), type={'部门': 'dept', '团队': 'team'}[row[2]]))
             elif write == POSITION:
                 if not target:
                     raise MissingBatchInput(f'请说明岗位“{name}”属于哪个组织。')

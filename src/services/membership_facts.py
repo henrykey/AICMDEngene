@@ -284,7 +284,8 @@ def roster(f, source):
         if scope["parent"] != "":
             evidence(scope["parent"], source)
     root = f["company"]
-    evidence(root, source)
+    if root != "":
+        evidence(root, source)
     for key, size in [("units", 4), ("posts", 4), ("people", 6)]:
         rows = f[key]
         require(isinstance(rows, list) and rows and all(isinstance(r, list) and len(r) == size for r in rows))
@@ -327,7 +328,7 @@ def roster(f, source):
     for action in ("组织设置", "岗位设置", "成员建档", "主要归属", "附加归属", "任职"):
         if groups[action]:
             batch = dict(action=action, rows=canonical_rows(action, groups[action]))
-            require(valid_batch_shape(batch))
+            require(valid_batch_shape(batch, unbound_company=not root))
             intents.append(
                 dict(
                     id=action,

@@ -781,7 +781,8 @@ async def test_subsidiary_binds_below_correct_business_tree(manager, parent):
 
 
 @pytest.mark.asyncio
-async def test_single_tree_publisher_with_team_and_readbacks():
+@pytest.mark.parametrize("root_type", ["tenant", "company"])
+async def test_single_tree_publisher_with_team_and_readbacks(root_type):
     from pathlib import Path
     from src.models.models import ConversationMessage
 
@@ -799,7 +800,7 @@ async def test_single_tree_publisher_with_team_and_readbacks():
                      ["沈乐", "", "", "编辑部", [], ["校对员"]], ["许宁", "", "", "版权部", ["编辑部"], ["校对员"]]])
     contacts = {person[0]: f"staff{i}@example.invalid" for i, person in enumerate(f["people"])}
     eng = engine_with(f, delta(*[[name, "email", "set", email, email] for name, email in contacts.items()]))
-    company_directory(eng, [dict(MANAGER, type="tenant", name="青岚出版社")])
+    company_directory(eng, [dict(MANAGER, type=root_type, name="青岚出版社")])
     req = TaskRequest(goal=goal)
     first = await plan(eng, req)
     assert first.type == "clarification_needed" and all(name in first.question for name in contacts)
@@ -1000,3 +1001,81 @@ async def test_g64_only_published_tenant_contract_replaces_legacy_read():
     retrieval = dict(raw_candidates=candidates, prompt_candidates=[legacy])
     assert await engine_with()._select_retrieved_commands("查资源", [], retrieval, SKILL) == [current]
     assert CommandRetriever._grant_contracts([legacy], {current["command"]: dict(current, available=False)}, None) == [legacy]
+
+
+@pytest.mark.asyncio
+async def test_company_management_node_binds_without_conversion():
+    eng, req = complete_roster()
+    company_directory(eng, [dict(MANAGER, type="company", name="Acme"),
+                            dict(ROOT, id=1000000, parentId=1, type="system_inactive", name="inactive", active=False)])
+    result = await plan(eng, req)
+    assert result.type == "plan_ready"
+    assert result.plan[0].params["path"]["id"] == 1
+    assert next(s for s in result.plan if s.command.endswith(".create_org")).params["parent_id"] == 1
+
+
+def check_company_creation(result, parent):
+    assert result.type == "plan_ready"
+    creates = [(i, s) for i, s in enumerate(result.plan) if s.command.endswith(".create_org")]
+    assert len(creates) == 2
+    i, company = creates[0]
+    expected = {"name": "Acme", "type": "company"}
+    if parent is not None:
+        expected["parent_id"] = parent
+    assert company.params == expected
+    ref = f"$.steps[{i}].response.id"
+    assert result.plan[i+1].params["path"]["id"] == ref
+    assert creates[1][1].params["parent_id"] == ref
+
+
+@pytest.mark.asyncio
+async def test_empty_container_plans_first_company_and_children():
+    eng, req = complete_roster()
+    company_directory(eng, [MANAGER])
+    check_company_creation(await plan(eng, req), None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice,parent", [([], None), (["North"], 504)])
+async def test_new_company_can_be_independent_or_subsidiary(choice, parent):
+    from src.models.models import ConversationMessage
+    eng, req = complete_roster()
+    company_directory(eng, [MANAGER, dict(ROOT, name="North")])
+    first = await plan(eng, req)
+    assert not first.plan and "North" in first.question and "independent" in first.question
+    eng._generate_plan_response.side_effect = [json.dumps({"new_company_parent": choice})]
+    req.conversation_history = [ConversationMessage(role="assistant", content=first.question),
+                                ConversationMessage(role="user", content="Under North" if choice else "Independent")]
+    check_company_creation(await plan(eng, req), parent)
+
+
+@pytest.mark.asyncio
+async def test_single_tree_new_company_must_be_a_subsidiary():
+    eng, req = complete_roster()
+    company_directory(eng, [dict(MANAGER, type="tenant", name="North")])
+    check_company_creation(await plan(eng, req), 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multiple", [False, True])
+async def test_unstated_company_uses_only_unambiguous_directory(multiple):
+    eng, req = complete_roster(company="", units=[["Design", "", "dept", "Lead"]])
+    req.goal = req.goal.replace("Acme", "")
+    company_directory(eng, [MANAGER, ROOT] + ([dict(ROOT, name="North", id=505)] if multiple else []))
+    result = await plan(eng, req)
+    if multiple:
+        assert not result.plan and "Acme" in result.question and "North" in result.question
+    else:
+        assert result.type == "plan_ready" and result.plan[0].params["path"]["id"] == 504
+
+
+@pytest.mark.asyncio
+async def test_changed_parent_choices_never_turn_subsidiary_into_independent():
+    from src.models.models import ConversationMessage
+    eng, req = complete_roster()
+    company_directory(eng, [MANAGER, dict(ROOT, name="North")])
+    first = await plan(eng, req)
+    req.conversation_history = [ConversationMessage(role="assistant", content=first.question),
+                                ConversationMessage(role="user", content="Under North")]
+    company_directory(eng, [MANAGER])
+    assert not (await plan(eng, req)).plan

@@ -30,7 +30,7 @@ from src.mcp.registry import MCPRegistry
 
 from src.services import membership_facts as facts
 from src.services.system_command_library import LIBRARY_NAME
-from src.services.membership_directory import company_paths, read_directory
+from src.services.membership_directory import DirectoryIncomplete, company_paths, read_directory
 from src.services.membership_batch_planning import (
     check_position_list, valid_batch_shape, ROSTER_TYPES, canonical_rows, MEMBER, CHECK_MEMBER,
     RosterPlan, MissingBatchInput, SUPERVISOR_READ, SUPERVISOR_WRITE, batch_commands as required_contracts, valid_batch,
@@ -1296,12 +1296,52 @@ class PlanningEngine:
             {'role': 'system', 'content': _guide(skill, '公司归属澄清', '')},
             {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}])
 
+    async def _place_company(self, request, skill, answer, rows, tenant_id, company, scope, english):
+        state = request._planning_facts
+        manager = next(row for row in rows if row['isTenant'])
+        multi = manager['type'] == 'container'
+        parents, issues = company_paths(rows, tenant_id, None, {})
+        kind, parent = scope.get('kind', 'any'), scope.get('parent')
+        choices = []
+        if multi and not parent and kind in ('any', 'independent'):
+            choices.append((None, []))
+        if kind in ('any', 'subsidiary'):
+            choices.extend((key, path) for key, path in parents if not parent or path[-1] == parent)
+        if not choices or (issues and not parents and kind == 'any'):
+            raise MissingBatchInput(f'No eligible location for {company}. Please check its parent.' if english else
+                                    f'未找到符合归属要求的“{company}”，请核对上级公司。')
+        if len(choices) == 1 and '_parent_paths' not in state:
+            return choices[0]
+        snapshot = [{'id': key, 'path': path} for key, path in choices]
+        if state.get('_company_options') == [] and state.get('_parent_paths') == snapshot:
+            reply = await self._company_reply(request, skill, answer, [path for _, path in choices])
+            if set(reply) == {'new_company_parent'}:
+                selected = [item for item in choices if item[1] == reply['new_company_parent']]
+                if len(selected) == 1:
+                    return selected[0]
+            if set(reply) == {'company'} and isinstance(reply['company'], str) and reply['company'].strip() and reply['company'] in answer:
+                return reply['company']
+        state['_company_options'] = []
+        state['_parent_paths'] = snapshot
+        listing = '、'.join(' → '.join(path) for _, path in choices if path)
+        if len(choices) == 1:
+            location = listing or ('independent' if english else '独立公司')
+            question = (f'The directory changed. Confirm the placement of {company}: {location}?' if english else
+                        f'组织目录已变化，请确认“{company}”的归属是否为“{location}”。')
+        elif choices[0][0] is None:
+            question = (f'No match for {company}. Should it be independent or a subsidiary of {listing}?' if english else
+                        f'还没有“{company}”。它是独立公司，还是要设在以下公司下面？{listing}')
+        else:
+            question = (f'Which company should {company} report to? {listing}' if english else
+                        f'“{company}”要设在哪家公司下面？{listing}')
+        raise MissingBatchInput(question)
+
     async def _bind_company(self, request, intents, f, members, tenant_id, auth_token, skill, answer):
         state = request._planning_facts
         company = state.get('_company_name', f['company'])
         english = f['language'] == 'en'
         previous = state.get('_company_options')
-        if previous == []:
+        if previous == [] and '_parent_paths' not in state:
             reply = await self._company_reply(request, skill, answer, [])
             name = reply.get('company')
             if set(reply) == {'company'} and isinstance(name, str) and name.strip() and name in answer:
@@ -1310,7 +1350,11 @@ class PlanningEngine:
             facts.require(auth_token and facts.number(tenant_id))
             client = self.mcp_registry.get_mcp('membership').http_client
             rows = await read_directory(client, 'GET /v2/orgs', auth_token, tenant_id)
-            options, issues = company_paths(rows, tenant_id, company, f.get('company_scope', {}))
+            scope = f.get('company_scope', {})
+            options, issues = company_paths(rows, tenant_id, company or None, scope)
+        except DirectoryIncomplete:
+            raise MissingBatchInput(f'Cannot verify the directory for {company}. Please retry later.' if english else
+                                    f'组织目录不完整，无法确认“{company}”的归属。') from None
         except Exception as error:
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
                 raise MissingBatchInput(f'No permission to view the directory for {company}.' if english else
@@ -1320,6 +1364,26 @@ class PlanningEngine:
                 f'暂时无法核实“{company}”的组织目录，请稍后重试。') from None
 
         state['_company_name'] = company
+        if not company and not options:
+            state['_company_options'] = []
+            raise MissingBatchInput('Which company should be set up?' if english else '请告诉我要设置编制的公司全称。')
+        if not options and not issues and not previous:
+            placement = await self._place_company(request, skill, answer, rows, tenant_id, company, scope, english)
+            if isinstance(placement, str):
+                corrected, _ = company_paths(rows, tenant_id, placement, scope)
+                if len(corrected) != 1:
+                    raise MissingBatchInput(f'Please check the company name: {placement}' if english else
+                                            f'请核对公司全称“{placement}”。')
+                company, options = placement, corrected
+                state['_company_name'] = company
+            else:
+                parent, path = placement
+                question = missing_roster_inputs([(intent, []) for intent in intents])
+                fill_roster_reply(intents, question, ({f['company']: company}, members))
+                intents[0]['new_company'] = dict(name=company, parent=parent, parent_path=' → '.join(path))
+                for intent in intents:
+                    intent['company'] = ' → '.join(path + [company])
+                return intents
         if not options:
             state['_company_options'] = []
             if not issues:
@@ -1339,7 +1403,7 @@ class PlanningEngine:
         if len({tuple(path) for path in paths}) != len(paths):
             raise MissingBatchInput(f'Companies named {company} share the same path. Please ask an administrator to distinguish them.' if english else
                                     f'多家“{company}”的组织路径完全相同，请联系管理员核对重名组织。')
-        if previous or len(options) > 1 or (issues and not f.get('company_scope')):
+        if previous or len(options) > 1 or (company and issues and not f.get('company_scope')):
             choices = [{'id': key, 'path': path} for key, path in options]
             selected = []
             if previous == choices:
@@ -1349,8 +1413,10 @@ class PlanningEngine:
             if len(selected) != 1:
                 request._planning_facts['_company_options'] = choices
                 listing = '\n'.join(' → '.join(path) for path in paths)
-                raise MissingBatchInput((f'Which company named {company} do you mean?' if english else
-                                         f'请确认要使用哪一家“{company}”。') + '\n' + listing)
+                title = ('Which company do you mean?' if english else '请选择要设置编制的公司。')
+                if company:
+                    title = f'Which company named {company} do you mean?' if english else f'请确认要使用哪一家“{company}”。'
+                raise MissingBatchInput(title + '\n' + listing)
             options = selected
         key, path = options[0]
         question = missing_roster_inputs([(intent, []) for intent in intents])
@@ -1363,7 +1429,7 @@ class PlanningEngine:
         source = request.goal
         try:
             saved = request._planning_facts or {}
-            f = {k: v for k, v in saved.items() if k not in ('_contacts', '_pending', '_username_retry', '_company_options', '_company_name')}
+            f = {k: v for k, v in saved.items() if k not in ('_contacts', '_pending', '_username_retry', '_company_options', '_company_name', '_parent_paths')}
             if not f or f.get('kind') == 'clarify':
                 content = source
                 if f:
