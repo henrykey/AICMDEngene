@@ -107,3 +107,23 @@ async def test_direct_read_result_preserves_unevaluated_authorization_boundary(s
     assert step.response_data['effective_permissions'] is None
     assert 'not evaluated' in step.result_content.lower()
     registry.execute_command.assert_awaited_once()
+
+
+@pytest.mark.parametrize("goal", ["List permissions", "查询权限"])
+async def test_permissions_use_task_language_not_lookup_value(server, goal):
+    from src.services.task_language import task_language
+    import re
+
+    zh = goal == "查询权限"
+    records = {"member_id": 41, "direct_permissions": [{"id": 1}], "role_permissions": []}
+    server.http_client.execute.return_value = deepcopy(records)
+    with task_language(goal):
+        direct = await server.get_subject_permissions(subject_type="member", subject_id="41",
+            auth_token="fixture", tenant_id=7)
+        grants = await server.get_member_effective_permissions(member_id="41", auth_token="fixture", tenant_id=7)
+    assert direct.data["permissions"] == grants.data["direct_permissions"] == records["direct_permissions"]
+    assert grants.data["effective_permissions_verified"] is False
+    for text in [direct.content, grants.content, *grants.data["limitations"]]:
+        assert bool(re.search(r"[一-龥]", text)) == zh
+        if zh:
+            assert not re.search(r"[a-zA-Z]{4,}", text)

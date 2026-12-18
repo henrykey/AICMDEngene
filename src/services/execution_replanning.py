@@ -3,6 +3,7 @@ from copy import deepcopy
 import re
 
 from fastapi import HTTPException
+from src.services.task_language import task_text, detect_language
 from src.services.membership_outcomes import describe_effect, describe_mcp_effect
 from src.models.models import GoalCoverageReview
 
@@ -43,37 +44,38 @@ def validate_resource_suffix(snapshot, suffix):
     params = snapshot.get('resource_readback')
     if params and (len(suffix) != 1 or suffix[0].get('command') != 'GET /v2/resources'
                    or suffix[0].get('params') != params):
-        raise ValueError('只能在当前租户按创建成功的资源系统代码查回一次。')
+        raise ValueError(task_text('resource_once', snapshot.get('reply_language')))
 
 
 def repair_snapshot(execution, steps, registry=None, *, allow_goal_completion=False):
+    language = detect_language(getattr(execution, "original_goal", None))
     if execution.cancel_requested or (execution.status not in {'failed', 'partial_failed'}
             and not (allow_goal_completion and execution.status == 'completed')):
-        raise HTTPException(409, '当前执行尚不能安全改计划，请先完成恢复或结果核对。')
+        raise HTTPException(409, task_text('wait_recovery', language))
     steps = sorted(steps, key=lambda step: step.step_number)
     if len(steps) != len(execution.original_plan) or [step.step_number for step in steps] != list(range(1, len(steps) + 1)):
-        raise HTTPException(409, '步骤记录不完整，不能安全改计划。')
+        raise HTTPException(409, task_text('incomplete_steps', language))
     resource_readback = _denied_resource_read(execution, steps)
     prefix = []
     for definition, step in zip(execution.original_plan, steps):
         if definition.get('command') != step.command:
-            raise HTTPException(409, '步骤记录与原计划不一致。')
+            raise HTTPException(409, task_text('step_mismatch', language))
         if step.status == 'success':
             if len(prefix) != step.step_number - 1 or step.rollback_status:
-                raise HTTPException(409, '已完成结果不能安全复用，请先核查执行记录。')
+                raise HTTPException(409, task_text('verify_records', language))
             prefix.append(deepcopy(definition))
         elif step.status not in {'failed', 'skipped', 'pending'}:
-            raise HTTPException(409, '存在未知操作结果，请先核对，不能重做任务。')
+            raise HTTPException(409, task_text('unknown_result', language))
         elif step.failure.get('status') in {401, 403} and not resource_readback:
-            raise HTTPException(409, '当前身份权限不足，请处理授权后再继续。')
+            raise HTTPException(409, task_text('denied', language))
         elif not read_only_command(step.command, registry) and step.dispatched is not False:
-            raise HTTPException(409, '存在未确认的写入结果，请先核对。')
+            raise HTTPException(409, task_text('unconfirmed', language))
     goal_completion = execution.status == 'completed'
     if goal_completion and (len(prefix) != len(steps) or not steps or execution.verification.get('goal', {}).get('status') == 'verified'):
-        raise HTTPException(409, '只有完整成功且目标仍未完成的执行可补规划。')
+        raise HTTPException(409, task_text('complete_only', language))
     if len(prefix) == len(steps) and not goal_completion:
-        raise HTTPException(409, '已执行的任务应核验结果，无需重新执行。')
-    return {'resource_readback': resource_readback, 'source_execution_id': execution.id, 'prefix': prefix, 'goal_completion': goal_completion,
+        raise HTTPException(409, task_text('verify_only', language))
+    return {'reply_language': language, 'resource_readback': resource_readback, 'source_execution_id': execution.id, 'prefix': prefix, 'goal_completion': goal_completion,
             'completed_steps': [step.model_dump(include={'step_number', 'command', 'description', 'status',
                 'response_data', 'result_content'}) for step in steps[:len(prefix)]],
             'remaining': deepcopy(execution.original_plan[len(prefix):]),
@@ -115,17 +117,17 @@ def distinct_writes(left, right):
 
 def repaired_plan(snapshot, suffix, registry=None, goal_review=None):
     if not suffix:
-        raise ValueError('尚未形成剩余工作的可执行方案，请补充业务资料。')
+        raise ValueError(task_text('remaining_data', snapshot.get('reply_language')))
     validate_resource_suffix(snapshot, suffix)
     goal_completion = snapshot.get('goal_completion', False)
     if goal_completion:
         try:
             review = GoalCoverageReview.model_validate(goal_review)
         except ValueError:
-            raise ValueError('剩余方案尚未通过原目标复核，请先补齐方案。')
+            raise ValueError(task_text('remaining_review', snapshot.get('reply_language')))
         positions = {index for item in review.requirements for index in item.steps}
         if not review.covered or positions != set(range(1, len(snapshot['prefix'])+len(suffix)+1)):
-            raise ValueError('剩余方案必须通过完整原目标复核，才能交给用户确认。')
+            raise ValueError(task_text('remaining_confirm', snapshot.get('reply_language')))
     permitted = {operation(step['command']) for step in snapshot['remaining']
                  if not read_only_command(step['command'], registry)}
     for step in suffix:
@@ -133,10 +135,10 @@ def repaired_plan(snapshot, suffix, registry=None, goal_review=None):
             continue
         key = operation(step['command'])
         if key not in permitted and not goal_completion:
-            raise ValueError('新方案增加了原剩余任务之外的写入操作，需要重新明确业务范围。')
+            raise ValueError(task_text('extra_write', snapshot.get('reply_language')))
         for completed in snapshot['prefix']:
             if operation(completed['command']) == key and not distinct_writes(completed, step):
-                raise ValueError('新方案可能重复已完成的写入，已停止，请明确剩余操作目标。')
+                raise ValueError(task_text('repeat_write', snapshot.get('reply_language')))
     plan = deepcopy(snapshot['prefix']) + deepcopy(suffix)
     for number, step in enumerate(plan, 1):
         step['step'] = number
@@ -147,14 +149,15 @@ def automatic_recovery_decision(execution, steps, task, registry=None):
     """Known safety and budget rules stay deterministic; the planner handles meaning."""
     import hashlib
     import json
+    language = detect_language(task.get("goal") or getattr(execution, "original_goal", None))
     if execution.cancel_requested or task.get('cancel_requested'):
-        return {'action': 'stopped', 'reason': 'cancelled', 'message': '取消已登记，系统不会继续自动调整。'}
+        return {'action': 'stopped', 'reason': 'cancelled', 'message': task_text('cancel_auto', language)}
     if execution.unknown_steps or execution.status == 'needs_review':
-        return {'action': 'stopped', 'reason': 'unknown_outcome', 'message': '操作结果尚未明确，请先核对实际结果。'}
+        return {'action': 'stopped', 'reason': 'unknown_outcome', 'message': task_text('unknown_auto', language)}
     if any(step.failure.get('status') in {401, 403} for step in steps):
-        return {'action': 'stopped', 'reason': 'permission', 'message': '当前身份无法完成操作，请处理登录或授权。'}
+        return {'action': 'stopped', 'reason': 'permission', 'message': task_text('denied_auto', language)}
     if execution.attempts >= 3 or task.get('repair_count', 0) >= 2:
-        return {'action': 'stopped', 'reason': 'budget', 'message': '已达到自动恢复预算，系统已停止，请检查未完成事项。'}
+        return {'action': 'stopped', 'reason': 'budget', 'message': task_text('budget', language)}
     goal_completion = (execution.status == 'completed' and bool(task.get('goal_completion_requirements'))
         and task.get('automatic_goal_source_execution_id') == execution.id)
     try:
@@ -167,6 +170,6 @@ def automatic_recovery_decision(execution, steps, task, registry=None):
         evidence = ['goal_completion', task['goal_completion_requirements']]
     fingerprint = hashlib.sha256(json.dumps(evidence, sort_keys=True, default=str).encode()).hexdigest()
     if task.get('automatic_failure_fingerprint') == fingerprint and task.get('automatic_source_execution_id') != execution.id:
-        return {'action': 'stopped', 'reason': 'repeated_failure', 'message': '调整后仍出现同一失败，系统已停止重复尝试。'}
+        return {'action': 'stopped', 'reason': 'repeated_failure', 'message': task_text('repeated', language)}
     return {'action': 'replanning', 'fingerprint': fingerprint,
-            'message': '正在保留完成结果，调整剩余方案。'}
+            'message': task_text('revising', language)}

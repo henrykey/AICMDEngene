@@ -6,6 +6,7 @@ import unicodedata
 
 from pypinyin import lazy_pinyin
 
+from src.services.task_language import task_text
 from src.services.membership_batch_planning import (
     AFFILIATE,
     ASSIGN,
@@ -134,7 +135,7 @@ def directories(f):
     require(set(f) == {"kind", "language", "domains"} and isinstance(f["domains"], list) and f["domains"])
     require(len(set(f["domains"])) == len(f["domains"]) and set(f["domains"]) <= DIRECTORIES.keys())
     return [
-        dict(id=d, description=DIRECTORIES[d], depends_on=[], source_details={"fixed": {"directory": d}})
+        dict(id=d, description=DIRECTORIES[d], depends_on=[], source_details={"fixed": {"directory": d, "language": f["language"]}})
         for d in f["domains"]
     ]
 
@@ -158,7 +159,7 @@ def resource_intent(f, source, tenant):
         role, resource = number(f["role_id"]), number(f["resource_id"])
         ids = re.findall(r"(?<![A-Za-z0-9_.-])[1-9][0-9]*(?![A-Za-z0-9_-]|\.[A-Za-z0-9])", source)
         require(sorted(ids) == sorted([str(role), str(resource)]))
-        label = f"授予角色 {role} 对资源 {resource} 的只读权限并核对"
+        label = f"Grant role {role} read-only access to resource {resource} and verify it" if f["language"] == "en" else f"授予角色 {role} 对资源 {resource} 的只读权限并核对"
         fixed = dict(scope=dict(subject_type="role", subject_id=role, resource_id=resource))
     else:
         fields = {"kind", "language", "system_code"}
@@ -167,15 +168,15 @@ def resource_intent(f, source, tenant):
         require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", code)
                 and re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(code) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])", source))
         fixed = dict(system_code=code)
-        label = f"查询资源 {code}"
+        label = f"Find resource {code}" if f["language"] == "en" else f"查询资源 {code}"
         if kind == "resource_create":
             fields.update(("name", "type", "access_mode"))
             evidence(f["name"], source)
             require(f["type"] in ("function", "data") and f["access_mode"] in ("whitelist", "blacklist"))
             fixed["create"] = {k: f[k] for k in ("name", "type", "access_mode", "system_code")}
-            label = f"创建资源 {f['name']} 并按 {code} 核对"
+            label = f"Create resource {f['name']} and verify it by code {code}" if f["language"] == "en" else f"创建资源 {f['name']} 并按 {code} 核对"
         require(set(f) == fields)
-    fixed.update(label=label, headers={"X-Tenant-ID": tenant})
+    fixed.update(language=f["language"], label=label, headers={"X-Tenant-ID": tenant})
     return [dict(id=kind, description=label, depends_on=[],
                  source_details={"fixed": fixed, "facts": [{"source": source}]})]
 
@@ -188,13 +189,13 @@ def fixed_plan(f):
             rows.append(dict(command="POST /v2/permissions", description=f["label"],
                              params=dict(headers=f["headers"], body=body)))
             query = dict(f["scope"], page=1, page_size=20)
-            command, label = "GET /v2/permissions", "核对角色对该资源的授权记录"
+            command, label = "GET /v2/permissions", task_text('verify_grant', f.get('language'))
         else:
             if "create" in f:
                 rows.append(dict(command="POST /v2/resources", description=f["label"],
                                  params=dict(headers=f["headers"], body=f["create"])))
             query = dict(system_code=f["system_code"])
-            command, label = "GET /v2/resources", "按系统代码核对资源"
+            command, label = "GET /v2/resources", task_text('verify_resource', f.get('language'))
         rows.append(dict(command=command, description=label, params=dict(headers=f["headers"], query=query)))
         return rows, [dict(requirement=f["label"], verification_kind="state" if len(rows) == 2 else "query",
                            steps=list(range(1, len(rows)+1)))]
@@ -206,9 +207,10 @@ def fixed_plan(f):
         )
     if "directory" in f:
         label = DIRECTORIES[f["directory"]]
+        title = task_text("list_" + f["directory"], f.get("language"))
         return (
-            [dict(command="GET /v2/" + label, description="查询 " + label, params={})],
-            [dict(requirement="查询 " + label, verification_kind="query", steps=[1])],
+            [dict(command="GET /v2/" + label, description=title, params={})],
+            [dict(requirement=title, verification_kind="query", steps=[1])],
         )
 
     rows, checks = [], []
@@ -223,44 +225,44 @@ def fixed_plan(f):
         return f"$.steps[{n - 1}].response.id"
 
     for field in ("username", "email"):
-        query(CHECK_MEMBER, f"按{field}查重，仅空结果继续，重复或无权限即停", search=f[field])
+        query(CHECK_MEMBER, task_text("check_identity", f.get("language"), field=task_text(field, f.get("language"))), search=f[field])
     for kind, key in ((ORG, "org"), (POSITION, "role")):
         ident, name = f[key]
         query(
             READ[kind],
-            f"核对租户{f['tenant']}内{name}的编号及启用状态，缺失或不符即停",
+            f"Check the ID and active status of {name} in tenant {f['tenant']}. Stop on a missing or conflicting match." if f.get("language") == "en" else f"核对租户{f['tenant']}内{name}的编号及启用状态，缺失或不符即停",
             path={"id": number(ident)},
         )
     user = query(
         "MCP.membership.lookup_role",
-        "核对本租户已有且启用的普通 User，非唯一匹配即停",
+        task_text('user_role', f.get('language')),
         query="User",
         response_format="json",
     )
     create = add(
         MEMBER,
-        "创建普通人类成员，不设密码、不邀请，响应不明即停且不重试",
+        task_text('create_member', f.get('language')),
         full_name=f["name"],
         username=f["username"],
         email=f["email"],
     )
     member = f"$.steps[{create - 1}].response.id"
-    grant = add(ASSIGN, "授予普通 User", member_id=member, role_id=user)
-    activate = add("POST /v2/members/{id}/activate", "激活成员", path={"id": member})
+    grant = add(ASSIGN, task_text('grant_user', f.get('language')), member_id=member, role_id=user)
+    activate = add("POST /v2/members/{id}/activate", task_text('activate', f.get('language')), path={"id": member})
     affiliation = add(
         "MCP.membership.assign_member_to_org",
-        "添加单条组织归属 " + f["relation"],
+        task_text("affiliation", f.get("language"), relation=task_text(f["relation"], f.get("language"))),
         member_id=member,
         org_id=str(number(f["org"][0])),
         relation_type=f["relation"],
     )
-    role = add(ASSIGN, "分配已有角色 " + f["role"][1], member_id=member, role_id=str(number(f["role"][0])))
-    profile = add(READ[MEMBER], "核对姓名、用户名、邮箱、非虚拟和 active", member_id=member)
+    role = add(ASSIGN, task_text('assign_role', f.get('language')) + f["role"][1], member_id=member, role_id=str(number(f["role"][0])))
+    profile = add(READ[MEMBER], task_text('verify_profile', f.get('language')), member_id=member)
     orgs = add(
-        READ[AFFILIATE], f"核对组织{f['org'][0]}有效归属 relation_type={f['relation']}", path={"id": member}
+        READ[AFFILIATE], task_text("check_affiliation", f.get("language"), org=f["org"][0], relation=task_text(f["relation"], f.get("language"))), path={"id": member}
     )
     roles = add(
-        READ[ASSIGN], f"核对 User 与角色{f['role'][0]}的分配和角色均启用且未过期", path={"id": member}
+        READ[ASSIGN], f"Verify that the User role and role {f['role'][0]} and both assignments are active and unexpired" if f.get("language") == "en" else f"核对 User 与角色{f['role'][0]}的分配和角色均启用且未过期", path={"id": member}
     )
     for write, read in (
         (create, profile),
@@ -290,7 +292,7 @@ def roster(f, source):
         rows = f[key]
         require(isinstance(rows, list) and rows and all(isinstance(r, list) and len(r) == size for r in rows))
         if len({r[0] for r in rows}) != len(rows):
-            raise MissingBatchInput("有同名对象，请分别提供唯一标识。")
+            raise MissingBatchInput(task_text('ambiguous_name', f.get('language')))
         for row in rows:
             evidence(row[0], source)
     units = {r[0] for r in f["units"]}

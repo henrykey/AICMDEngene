@@ -22,7 +22,8 @@ from src.models.models import (
 )
 from src.models.command_set import CommandSet
 from src.models.command import Command
-from src.services.membership_llm_client import MembershipChatError, detect_language as _detect_language, membership_llm_client as llm_client
+from src.services.membership_llm_client import MembershipChatError, membership_llm_client as llm_client
+from src.services.task_language import in_task_language, response_language as _detect_language, task_language, task_text
 from src.services.command_retriever import CommandRetriever
 from src.services.membership_outcomes import describe_effect, positive_id
 from src.services.task_mode_selector import TaskModeSelector
@@ -238,50 +239,6 @@ class DateTimeEncoder(JSONEncoder):
         return super().default(o)
 
 
-class BilingualMessages:
-    """Bilingual message templates for user-facing responses."""
-
-    MESSAGES = {
-        'zh': {
-            'question_headline': '需要你补充一点信息',
-            'question_next_action': '补充必要信息后，我会继续处理这个请求。',
-            'question_debug_hint': '调试详情包含规划失败或待确认的技术原因。',
-            'direct_result_headline': '已直接完成请求',
-            'direct_result_default': '我已经直接完成这项请求。',
-            'direct_result_debug_hint': '如需查看调用的工具、参数和原始结果，可展开调试详情。',
-            'plan_headline': '我会按这个思路处理',
-            'plan_next_action': '确认后即可执行；正式结果会用自然语言返回。',
-            'plan_debug_hint': '调试详情会保留具体命令、参数和步骤状态，便于测试。',
-            'fallback_headline': '已接收请求',
-            'fallback_summary_prefix': '我会处理这个请求：',
-            'fallback_default': '我会继续处理这个请求。',
-            'fallback_next_action': '执行后我会返回自然语言结果。',
-            'fallback_debug_hint': '调试详情中仍可查看内部规划。',
-        },
-        'en': {
-            'question_headline': 'Need more information',
-            'question_next_action': 'After you provide the necessary information, I will continue processing this request.',
-            'question_debug_hint': 'Debug details contain planning failures or technical clarifications needed.',
-            'direct_result_headline': 'Request completed',
-            'direct_result_default': 'I have completed this request directly.',
-            'direct_result_debug_hint': 'Expand debug details to view tools called, parameters, and raw results.',
-            'plan_headline': 'Proposed plan',
-            'plan_next_action': 'Review the plan and confirm when you are ready to proceed.',
-            'plan_debug_hint': 'Debug details retain specific commands, parameters, and step status for testing.',
-            'fallback_headline': 'Request received',
-            'fallback_summary_prefix': 'I will process this request: ',
-            'fallback_default': 'I will continue processing this request.',
-            'fallback_next_action': 'After execution, I will return results in natural language.',
-            'fallback_debug_hint': 'Debug details still show internal planning.',
-        },
-    }
-
-    @classmethod
-    def get(cls, language: str, key: str, default: str = None) -> str:
-        """Get a message in the specified language."""
-        return cls.MESSAGES.get(language, cls.MESSAGES['en']).get(key, default or '')
-
-
 class PlanningEngine:
     MAX_GOAL_REVIEW_ROUNDS = 2
 
@@ -438,33 +395,33 @@ class PlanningEngine:
         language = _detect_language(goal)
 
         if question:
-            headline = BilingualMessages.get(language, 'question_headline')
+            headline = task_text('question_headline', language)
             summary = question
             user_plan = UserPlanSummary(
                 headline=headline,
                 summary=summary,
                 steps=[],
-                nextAction=BilingualMessages.get(language, 'question_next_action'),
-                debugHint=BilingualMessages.get(language, 'question_debug_hint'),
+                nextAction=task_text('question_next_action', language),
+                debugHint=task_text('question_debug_hint', language),
             )
             return summary, user_plan
 
         if direct_result:
             content = str(direct_result.get("content", "")).strip()
-            headline = BilingualMessages.get(language, 'direct_result_headline')
-            summary = content or BilingualMessages.get(language, 'direct_result_default')
+            headline = task_text('direct_result_headline', language)
+            summary = content or task_text('direct_result_default', language)
             user_plan = UserPlanSummary(
                 headline=headline,
                 summary=summary,
                 steps=[],
                 nextAction=None,
-                debugHint=BilingualMessages.get(language, 'direct_result_debug_hint'),
+                debugHint=task_text('direct_result_debug_hint', language),
             )
             return summary, user_plan
 
         natural_steps = [step.description.strip() for step in (steps or []) if step.description.strip()]
         if natural_steps:
-            headline = BilingualMessages.get(language, 'plan_headline')
+            headline = task_text('plan_headline', language)
             if roster:
                 message, summary, natural_steps = roster_summary(*roster, language == 'en')
             elif len(natural_steps) == 1:
@@ -477,18 +434,18 @@ class PlanningEngine:
                 headline=headline,
                 summary=summary,
                 steps=natural_steps,
-                nextAction=BilingualMessages.get(language, 'plan_next_action'),
-                debugHint=BilingualMessages.get(language, 'plan_debug_hint'),
+                nextAction=task_text('plan_next_action', language),
+                debugHint=task_text('plan_debug_hint', language),
             )
             return message, user_plan
 
-        fallback = BilingualMessages.get(language, 'fallback_summary_prefix', '') + normalized_goal if normalized_goal else BilingualMessages.get(language, 'fallback_default')
+        fallback = task_text('fallback_summary_prefix', language, '') + normalized_goal if normalized_goal else task_text('fallback_default', language)
         return fallback, UserPlanSummary(
-            headline=BilingualMessages.get(language, 'fallback_headline'),
+            headline=task_text('fallback_headline', language),
             summary=fallback,
             steps=[],
-            nextAction=BilingualMessages.get(language, 'fallback_next_action'),
-            debugHint=BilingualMessages.get(language, 'fallback_debug_hint'),
+            nextAction=task_text('fallback_next_action', language),
+            debugHint=task_text('fallback_debug_hint', language),
         )
 
     def _extract_member_name_from_goal(self, goal: str) -> Optional[str]:
@@ -538,7 +495,7 @@ class PlanningEngine:
 
         lookup_step = PlanStep(
             step=dependent_step.step,
-            description=f"从成员列表中定位“{member_name}”的成员ID",
+            description=task_text("member_lookup", name=member_name),
             command="MCP.membership.get_member_id",
             params={
                 "query": member_name,
@@ -613,7 +570,7 @@ class PlanningEngine:
 
         lookup_step = PlanStep(
             step=dependent_step.step,
-            description=f"查找用户{member_name}的成员ID",
+            description=task_text("member_lookup", name=member_name),
             command="MCP.membership.get_member_id",
             params={
                 "query": member_name,
@@ -845,7 +802,7 @@ class PlanningEngine:
                     continue
                 candidate = str(org.get("name", ""))
                 if self._org_name_similarity(name, candidate) >= 0.75:
-                    return f"已有名称相近的组织“{candidate}”，请确认复用该组织还是新建“{name}”。"
+                    return task_text("similar_org", candidate=candidate, name=name)
         return None
 
     async def _review_goal_coverage(self, request, steps, completed_count=0, commands=None):
@@ -950,7 +907,7 @@ class PlanningEngine:
                     'If work is missing, return covered=false and identify it; ask only for genuinely missing business facts.')}]
 
     async def review_completed_task(self, request, steps, tenant_id, user_id, auth_token):
-        with llm_client.request_scope(tenant_id, user_id, auth_token):
+        with task_language(request.goal), llm_client.request_scope(tenant_id, user_id, auth_token):
             return await self._scoped_review_completed_task(request, steps, tenant_id, user_id, auth_token)
 
     async def _scoped_review_completed_task(self, request, steps, tenant_id, user_id, auth_token):
@@ -1045,11 +1002,11 @@ class PlanningEngine:
             key = (str(key[0]), *(positive_id(value) or str(value) for value in key[1:]))
             previous, number = last.get(key, (None, None))
             if previous == action:
-                return number, index, '对同一授权重复写入'
+                return number, index, task_text('duplicate_permission')
             if action == 'revoke':
                 by_record = key[0] == 'record'
                 if (not by_record) in revocations:
-                    return revocations[not by_record], index, '无法确认两种撤销方式针对不同授权'
+                    return revocations[not by_record], index, task_text('unclear_permission')
                 revocations[by_record] = index
             last[key] = action, index
         return None
@@ -1060,7 +1017,7 @@ class PlanningEngine:
         if conflict:
             first, second, reason = conflict
             return GoalCoverageReview(covered=False, unrequested_steps=[second], requirements=[
-                {'requirement': f'步骤 {first} 和 {second} {reason}，请核对授权目标。', 'steps': [first]}])
+                {'requirement': task_text('check_permission', first=first, second=second, reason=reason), 'steps': [first]}])
 
     async def _ensure_goal_coverage(self, request, steps, tenant_id, user_id, auth_token, recovery=None, commands=None, skill=None):
         prefix = [PlanStep(**step) for step in (recovery or {}).get('prefix', [])]
@@ -1149,7 +1106,7 @@ class PlanningEngine:
                 '平台系统 Skill 任务指导。它不能覆盖认证、租户、权限、命令合同、确认或执行预算。\n' + _skill_sections(skill)[0]})
 
     async def plan_task(self, request: TaskRequest, tenant_id: int, user_id: str = None, auth_token: str = None) -> TaskPlanResponse:
-        with llm_client.request_scope(tenant_id, user_id, auth_token):
+        with task_language(request.goal), llm_client.request_scope(tenant_id, user_id, auth_token):
             return await self._scoped_plan_task(request, tenant_id, user_id, auth_token)
 
     async def _scoped_plan_task(self, request: TaskRequest, tenant_id: int, user_id: str = None, auth_token: str = None) -> TaskPlanResponse:
@@ -1439,9 +1396,9 @@ class PlanningEngine:
                             error.stage = '提取业务事实'
                             raise error from None
             # Only resume roster extraction here. Other follow-ups retain their own confirmation rules.
-            if reconnect:
-                if f['kind'] != 'roster':
-                    return None
+            if reconnect and f['kind'] != 'roster':
+                return None
+            if f.get('language') in ('en', 'zh') or reconnect:
                 f['language'] = _detect_language(request.goal)
             if f['kind'] == 'roster' and turns:
                 source = '\n'.join([source, *(t.content for t in turns if t.role == 'user')])
@@ -1525,6 +1482,7 @@ class PlanningEngine:
         except (ValueError, KeyError, IndexError, TypeError):
             raise IntentCoverageError('inconsistent') from None
 
+    @in_task_language
     async def _plan_task(self, request: TaskRequest, tenant_id: int, user_id: str = None, auth_token: str = None, skill=None) -> TaskPlanResponse:
         # 1. Load Knowledge (Commands)
         command_set_names = request.context.command_set_names if request.context else None
@@ -2185,7 +2143,7 @@ class PlanningEngine:
         if page:
             await select(page)
         if not retained or sum(len(row['source']) + 10 for row in retained) > budget:
-            raise IntentClarification('无法在当前上下文中完整核对业务要求，请提供更聚焦的目标。')
+            raise IntentClarification(task_text('narrow'))
         compact = request.model_copy(update={'goal': '\n'.join(r['source'] for r in retained),
                                              'conversation_history': []})
         compact._planning_sources = retained
@@ -2452,8 +2410,7 @@ class PlanningEngine:
                     raise ValueError('Missing member duplicate check contract')
                 query = ({'search': value} if lookup == CHECK_MEMBER else
                          {'query': {'keyword': value}, 'headers': {'X-Tenant-ID': tenant_id}})
-                label = '用户名' if field == 'username' else '邮箱'
-                result.append(dict(command=lookup, params=query, description=f'核对新成员的{label}是否重复'))
+                result.append(dict(command=lookup, params=query, description=task_text('duplicate', field=task_text(field))))
             if obsolete or len(result) != index - start:
                 row = dict(row, params=rebase(params))
             indexes[index] = start + len(result)
@@ -2610,7 +2567,7 @@ class PlanningEngine:
 
             if await self._checked_intent_response(messages, '编号核对', parse):
                 return None
-        return '请确认所提供的数字是资源编号还是系统代码。'
+        return task_text('resource_number')
 
     @staticmethod
     def _resource_identity_question(step, intent, earlier):
@@ -2628,7 +2585,7 @@ class PlanningEngine:
                 for index, prior in enumerate(earlier):
                     if value == resource_id_reference(prior['command'], index):
                         return None
-            return '查询权限详情需要资源编号，请确认对应资源。'
+            return task_text('permission_target')
         if step.command == 'GET /api/v1/resources/{systemCode}':
             value = params.get('path', {}).get('systemCode')
         elif step.command == 'GET /v2/resources':
@@ -2640,9 +2597,13 @@ class PlanningEngine:
         if str(value).isdecimal() and not any(
                 re.search(r'(?:系统代?码|资源编码|system[ _]?code)\s*(?:为|是|[:：=])?\s*'
                           + re.escape(str(value)) + r'(?!\d)', fact['source'], re.I) for fact in evidence):
-            return '请提供资源的系统代码或名称，当前查询无法直接使用资源记录编号。'
+            return task_text('resource_code')
 
     async def _plan_each_intent(self, intent_batches, tenant_id, request, skill, auth_token=None):
+        with task_language(request.goal):
+            return await self._scoped_plan_each_intent(intent_batches, tenant_id, request, skill, auth_token)
+
+    async def _scoped_plan_each_intent(self, intent_batches, tenant_id, request, skill, auth_token):
         """Build a single existing-format plan from ordered, scoped intent drafts."""
         language = _detect_language(request.goal)
         if '多轮资料' in _skill_sections(skill)[1]:
@@ -2660,7 +2621,7 @@ class PlanningEngine:
                 for row in people:
                     if not row[1]:
                         row[1] = defaults[row[0]]
-        question = missing_roster_inputs(intent_batches)
+        question = missing_roster_inputs(intent_batches, language)
         if question:
             return {'question': question, 'plan': [], 'confidence': 0.0}
         steps = []
@@ -2684,7 +2645,7 @@ class PlanningEngine:
                 draft, _ = facts.fixed_plan(fixed)
                 data = {'confidence':1.0}
                 if 'directory' not in fixed and intent['id'] != 'resource_lookup':
-                    data['risk_assessment'] = {'level':'high','message':'身份、范围或权限不符即停，不盲重试。'}
+                    data['risk_assessment'] = {'level':'high','message':task_text('safety')}
             elif intent.get('source_details', {}).get('batch'):
                 try:
                     draft, _ = roster.expand(intent, first_index, predecessors)
@@ -2735,7 +2696,7 @@ class PlanningEngine:
                         continue
                     if not detail:
                         raise ValueError('Missing organization detail readback contract')
-                    check = PlanStep(step=len(steps) + 1, description=f'核对第{index + 1}步的组织资料和父级',
+                    check = PlanStep(step=len(steps) + 1, description=task_text('verify_parent', step=index + 1),
                                      command=detail['command'], params={'org_id': ref})
                     self._validate_intent_parameters(check, detail)
                     steps.append(check.model_dump())
@@ -2922,7 +2883,7 @@ class PlanningEngine:
                 result[row[1]] = vacancies[row[0]]
                 seen.add(row[0])
             if seen != missing:
-                raise IntentClarification('请确认空缺岗位对应的完整岗位名称。')
+                raise IntentClarification(task_text('vacancy'))
             return result
 
         return await self._checked_intent_response(messages, '岗位指代', parse)
@@ -2945,7 +2906,7 @@ class PlanningEngine:
             if len(matches) == 1:
                 changes[title] = matches[0]
         if len({changes.get(r[0], r[0]) for r in rows}) != len(rows):
-            raise IntentClarification('岗位原名无法唯一对应，请确认。')
+            raise IntentClarification(task_text('post'))
         return changes
 
     async def _check_owner_evidence(self, rows, sources, references, skill):
@@ -3053,7 +3014,7 @@ class PlanningEngine:
                             if '岗位核对' in _skill_sections(skill)[1]:
                                 alias = name
                         if (name in roots and roots[name] != alias) or (name not in roots and alias in roots.values()):
-                            raise IntentClarification('请确认各根机构的名称及其对应关系。')
+                            raise IntentClarification(task_text('roots'))
                         roots[name] = alias
                     else:
                         vacancies[name] = index
@@ -3210,7 +3171,7 @@ class PlanningEngine:
                     if isinstance(row, list) and len(row) == 3 and isinstance(row[0], str):
                         if row[0] in roots or row[0] in roots.values():
                             if row[1]:
-                                raise IntentClarification('请确认该组织是已有的上级机构还是需要新建的下级组织。')
+                                raise IntentClarification(task_text('parent'))
                             continue
                         if isinstance(row[1], str):
                             row[1] = roots.get(row[1], row[1])
@@ -3282,7 +3243,7 @@ class PlanningEngine:
                 return batch, facts
             except FactDispute:
                 if attempt:
-                    raise IntentClarification(f'请确认{action}中的对象与对应关系。') from None
+                    raise IntentClarification(task_text('relationships', action=action)) from None
 
     async def _decompose_business_intents(self, request, skill, *, repair=None):
         """Split an objective into ordered business intentions without selecting tools."""
@@ -3759,7 +3720,7 @@ Do not ask the user to supply or change this tenant, and do not override it with
         return messages
 
     async def repair_task(self, request, recovery, tenant_id, user_id, auth_token):
-        with llm_client.request_scope(tenant_id, user_id, auth_token):
+        with task_language(request.goal), llm_client.request_scope(tenant_id, user_id, auth_token):
             return await self._scoped_repair_task(request, recovery, tenant_id, user_id, auth_token)
 
     async def _scoped_repair_task(self, request, recovery, tenant_id, user_id, auth_token):
@@ -3775,9 +3736,9 @@ Do not ask the user to supply or change this tenant, and do not override it with
             if (candidate.type != 'plan_ready' or len(rows) != 1 or rows[0].command != 'GET /v2/resources'
                     or rows[0].params != recovery['resource_readback']):
                 return TaskPlanResponse(type='clarification_needed', confidence=0, skillUse=reference,
-                    question='资源已创建。请确认要按原系统代码查询当前租户的资源列表，保留已完成的创建结果。')
+                    question=task_text('read_created'))
             repaired = dict(plan=[rows[0].model_dump()], confidence=candidate.confidence, skill_use=reference,
-                            plan_description='保留原创建结果，仅按原系统代码查回资源。')
+                            plan_description=task_text('reuse_created'))
         else:
             repaired = await self.repair_plan(goal=request.goal, tenant_id=tenant_id,
                 failed_plan=recovery['completed_steps'] + [dict(step, status='not_completed') for step in recovery['remaining']],
@@ -3793,12 +3754,12 @@ Do not ask the user to supply or change this tenant, and do not override it with
             if not goal_review.covered or question:
                 return TaskPlanResponse(type='clarification_needed' if question else 'planning_failed', confidence=0,
                     question=question, goalReview=goal_review, skillUse=repaired.get('skill_use'),
-                    assistantMessage=question or '剩余方案尚未覆盖完整目标，已停止；已完成结果保留。')
+                    assistantMessage=question or task_text('repair_uncovered'))
         _, user_plan = self._build_user_plan_summary(request.goal, steps=steps, question=repaired.get('question'))
         if user_plan and not repaired.get('question'):
-            user_plan = user_plan.model_copy(update={'headline': '剩余方案待确认',
-                'summary': f"已保留 {len(recovery['completed_steps'])} 个成功步骤。" + user_plan.summary,
-                'next_action': '请确认剩余操作；已完成的步骤不会重做。'})
+            user_plan = user_plan.model_copy(update={'headline': task_text('repair_title'),
+                'summary': task_text("retained", count=len(recovery["completed_steps"])) + user_plan.summary,
+                'next_action': task_text('repair_action')})
         return TaskPlanResponse(type='clarification_needed' if repaired.get('question') else 'plan_ready',
             confidence=repaired['confidence'], question=repaired.get('question'), plan=steps, userPlan=user_plan, goalReview=goal_review, skillUse=repaired.get('skill_use'),
             assistantMessage=repaired.get('question') or repaired.get('plan_description'))
@@ -3816,7 +3777,7 @@ Do not ask the user to supply or change this tenant, and do not override it with
         context: Optional[TaskRequestContext] = None,
         skill_reference=None,
     ) -> Dict[str, Any]:
-        with llm_client.request_scope(tenant_id, user_id, auth_token):
+        with task_language(goal), llm_client.request_scope(tenant_id, user_id, auth_token):
             return await self._scoped_repair_plan(goal, tenant_id, failed_plan, failure_summary, guidance, conversation_history, user_id, auth_token, context, skill_reference)
 
     async def _scoped_repair_plan(

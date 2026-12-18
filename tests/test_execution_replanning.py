@@ -18,7 +18,7 @@ READ = {'step': 2, 'command': 'GET /v2/members/{id}', 'description': '读取',
 def fixture():
     execution = ExecutionRecord(_id='a'*24, tenant_id=7, plan_id='plan', created_by='19',
         task_id='b'*32, task_revision=1, total_steps=2, global_timeout=60,
-        status='partial_failed', original_plan=[CREATE, READ])
+        status='partial_failed', original_goal='创建并核对成员', original_plan=[CREATE, READ])
     steps = [StepExecution(_id='c'*24, execution_id=execution.id, step_number=1,
         command=CREATE['command'], description='create', status='success', response_data={'id': 41}),
         StepExecution(_id='d'*24, execution_id=execution.id, step_number=2,

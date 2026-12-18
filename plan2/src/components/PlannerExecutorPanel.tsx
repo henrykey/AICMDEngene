@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api } from '../lib/api';
 import { taskActionError } from '../lib/taskFeedback';
 import { useTask } from '../contexts/TaskContext';
@@ -50,18 +50,23 @@ function extractResultPayload(data: any) {
     return data.data || data.member || data.organization || data.org || data.role || data.resource || data;
 }
 
-function getDisplayName(item: any) {
+function getDisplayName(item: any, isChinese: boolean) {
     const nestedRole = item?.role && typeof item.role === 'object' ? item.role : null;
     const nestedSubject = item?.member && typeof item.member === 'object' ? item.member : null;
     const nestedOrg = item?.org && typeof item.org === 'object' ? item.org : null;
     const nested = nestedRole || nestedSubject || nestedOrg;
     return item?.fullName || item?.full_name || item?.name || item?.username || item?.code || item?.title ||
         nested?.fullName || nested?.full_name || nested?.name || nested?.username || nested?.code || nested?.title ||
-        item?.id || nested?.id || 'Unknown';
+        item?.id || nested?.id || (isChinese ? '未知' : 'Unknown');
 }
 
-function formatFieldValue(value: any) {
-    if (value === undefined || value === null || value === '') return 'N/A';
+const statusLabels: Record<string, string> = {
+    active: '已启用', inactive: '未激活', disabled: '已停用', pending: '待处理', suspended: '已暂停',
+};
+
+function formatFieldValue(value: any, isChinese: boolean, key?: string) {
+    if (value === undefined || value === null || value === '') return isChinese ? '无' : 'N/A';
+    if (isChinese && key === 'status' && typeof value === 'string') return statusLabels[value.toLowerCase()] ?? value;
     if (typeof value === 'object') return `\`${JSON.stringify(value)}\``;
     return String(value);
 }
@@ -69,7 +74,7 @@ function formatFieldValue(value: any) {
 function formatObjectDetails(payload: Record<string, any>, isChinese: boolean) {
     const labels: Record<string, string> = isChinese
         ? {
-            id: 'ID',
+            id: '编号',
             username: '用户名',
             fullName: '姓名',
             full_name: '姓名',
@@ -97,26 +102,28 @@ function formatObjectDetails(payload: Record<string, any>, isChinese: boolean) {
     const preferredKeys = ['id', 'username', 'fullName', 'full_name', 'name', 'email', 'status', 'phone', 'alias', 'code', 'type'];
     const lines = preferredKeys
         .filter((key) => payload[key] !== undefined && payload[key] !== null)
-        .map((key) => `- **${labels[key] || key}**: ${formatFieldValue(payload[key])}`);
+        .map((key) => `- **${labels[key] || key}**: ${formatFieldValue(payload[key], isChinese, key)}`);
     return lines.join('\n');
 }
 
-function formatListItem(item: any) {
-    if (!item || typeof item !== 'object') return `- ${formatFieldValue(item)}`;
+function formatListItem(item: any, isChinese: boolean) {
+    if (!item || typeof item !== 'object') return `- ${formatFieldValue(item, isChinese)}`;
     const role = item.role && typeof item.role === 'object' ? item.role : null;
-    const details = [
-        role?.id !== undefined ? `role ID: ${role.id}` : null,
-        role?.code ? `code: ${role.code}` : null,
-        role?.description ? `description: ${role.description}` : null,
-        item.id !== undefined ? `ID: ${item.id}` : null,
-        item.username ? `username: ${item.username}` : null,
-        item.email ? `email: ${item.email}` : null,
-        item.status ? `status: ${item.status}` : null,
-        item.org_id !== undefined ? `org ID: ${item.org_id}` : null,
-    ].filter(Boolean);
+    const fields = [
+        ['role ID', '角色编号', role?.id],
+        ['code', '编码', role?.code],
+        ['description', '说明', role?.description],
+        ['ID', '编号', item.id],
+        ['username', '用户名', item.username],
+        ['email', '邮箱', item.email],
+        ['status', '状态', item.status],
+        ['org ID', '组织编号', item.org_id],
+    ];
+    const details = fields.filter(([, , value]) => value != null && value !== '').map(([key, label, value]) =>
+        (isChinese ? label + '：' : key + ': ') + formatFieldValue(value, isChinese, key));
     return details.length > 0
-        ? `- **${getDisplayName(item)}** (${details.join(', ')})`
-        : `- **${getDisplayName(item)}**`;
+        ? `- **${getDisplayName(item, isChinese)}** (${details.join(isChinese ? '，' : ', ')})`
+        : `- **${getDisplayName(item, isChinese)}**`;
 }
 
 function formatGenericExecutionResult(step: ExecutionDetail['steps'][number], isChinese: boolean) {
@@ -138,14 +145,14 @@ function formatGenericExecutionResult(step: ExecutionDetail['steps'][number], is
 
     if (Array.isArray(data)) {
         const title = isChinese ? `**查询完成，共 ${data.length} 条结果：**` : `**Query completed with ${data.length} result(s):**`;
-        return [title, '', ...data.map(formatListItem)].join('\n');
+        return [title, '', ...data.map(item => formatListItem(item, isChinese))].join('\n');
     }
 
     if (typeof data === 'object') {
         const payload = extractResultPayload(data);
         if (Array.isArray(payload)) {
             const title = isChinese ? `**查询完成，共 ${payload.length} 条结果：**` : `**Query completed with ${payload.length} result(s):**`;
-            return [title, '', ...payload.map(formatListItem)].join('\n');
+            return [title, '', ...payload.map(item => formatListItem(item, isChinese))].join('\n');
         }
 
         if (payload && typeof payload === 'object') {
@@ -191,6 +198,7 @@ interface GoalOutcome {
 }
 
 interface ExecutionDetail {
+    reply_language?: 'en' | 'zh';
     verification?: { goal?: GoalOutcome };
     successor_execution_id?: string;
     task_response?: import('../contexts/TaskContext').PlanResponse;
@@ -264,7 +272,7 @@ interface ExecutionDetail {
 }
 
 const PlannerExecutorPanel: React.FC = () => {
-    const { currentPlanResponse, setCurrentPlanResponse, conversationHistory, setConversationHistory,
+    const { currentPlanResponse, setCurrentPlanResponse, setConversationHistory,
         taskViewVersion, isCurrentTaskView, isRestoringTask, taskReadError } = useTask();
     const viewIsCurrent = () => isCurrentTaskView(taskViewVersion);
     const [executionSteps, setExecutionSteps] = useState<ExecutionStep[]>([]);
@@ -277,7 +285,6 @@ const PlannerExecutorPanel: React.FC = () => {
     const [executionSummary, setExecutionSummary] = useState<ExecutionDetail['userSummary'] | null>(null);
     const [showDebugDetails, setShowDebugDetails] = useState(false);
     const [repairHint, setRepairHint] = useState<ExecutionDetail['repairHint'] | null>(null);
-    const [originalGoal, setOriginalGoal] = useState<string | null>(null);
     const [repairGuidance, setRepairGuidance] = useState('');
     const [canReconcile, setCanReconcile] = useState(false);
     const [recoveryMessage, setRecoveryMessage] = useState('');
@@ -297,19 +304,8 @@ const PlannerExecutorPanel: React.FC = () => {
     }, []);
     const postedExecutionResultsRef = useRef<Set<string>>(new Set());
 
-    // Helper to detect if current goal is Chinese
-    // Check multiple sources: originalGoal, question, userPlan summary, or last user message in conversation
-    const isChinese = useMemo(() => {
-        const goalText =
-            currentPlanResponse?.taskGoal || originalGoal ||
-            currentPlanResponse?.question ||
-            currentPlanResponse?.userPlan?.summary ||
-            currentPlanResponse?.user_plan?.summary ||
-            (conversationHistory.length > 0
-                ? [...conversationHistory].reverse().find(msg => msg.role === 'user')?.content || ''
-                : '');
-        return /[\u4e00-\u9fff]/.test(goalText);
-    }, [originalGoal, currentPlanResponse?.taskGoal, currentPlanResponse?.question, currentPlanResponse?.userPlan?.summary, currentPlanResponse?.user_plan?.summary, conversationHistory]);
+    const isChinese = currentPlanResponse?.replyLanguage === 'zh';
+
 
     // Initialize steps from plan response
     useEffect(() => {
@@ -333,7 +329,6 @@ const PlannerExecutorPanel: React.FC = () => {
         setExecutionSummary(null);
         setGoalOutcome(null);
         setRepairHint(null);
-        setOriginalGoal(null);
         setRepairGuidance('');
         postedExecutionResultsRef.current.clear();
         setShowDebugDetails(false);
@@ -413,8 +408,10 @@ const PlannerExecutorPanel: React.FC = () => {
                     }
                     return;
                 }
+                const resultInChinese = (data.reply_language ?? currentPlanResponse?.replyLanguage) === 'zh';
                 setRecoveryMessage(data.status === 'completed' && data.recovery?.action === 'verifying_results'
-                    ? 'Verification finished. Review the individual results.' : data.recovery?.message || '');
+                    ? (resultInChinese ? '核验已结束，请查看逐项结果。' : 'Verification finished. Review the individual results.')
+                    : data.recovery?.message || '');
                 if (data.attempts !== undefined) setRunBudget({ attempts: data.attempts, maximum: data.max_attempts ?? 3 });
                 setStepTimeLimit(data.global_timeout ?? null);
                 setRepairTimeLimit(data.repair_timeout_seconds ?? null);
@@ -455,7 +452,6 @@ const PlannerExecutorPanel: React.FC = () => {
                 setCanReconcile(data.can_reconcile === true);
                 setCancelRequested(data.cancel_requested === true);
                 setRepairHint((data.repairHint ?? data.repair_hint ?? null) as any);
-                setOriginalGoal(data.originalGoal ?? data.original_goal ?? null);
                 if (data.error_message) {
                     setExecutionError(data.error_message);
 
@@ -506,22 +502,16 @@ const PlannerExecutorPanel: React.FC = () => {
                                     // Check for permissions in response_data.data.permissions (MCP tool result structure)
                                     const permissions = rd?.data?.permissions || rd?.permissions;
                                     if (permissions && Array.isArray(permissions)) {
-                                        // Detect language from original goal for bilingual output
-                                        // Use data.originalGoal directly to avoid stale closure issues
-                                        const goalText = (data.originalGoal ?? data.original_goal ?? originalGoal) || '';
-                                        const hasChinese = /[\u4e00-\u9fff]/.test(goalText);
-                                        const isChinese = hasChinese;
-
                                         // Format permissions as a readable list
                                         const permissionList = permissions.map((p: any) => {
                                             const parts = [];
                                             if (p.name) parts.push(p.name);
                                             if (p.code) parts.push(`[${p.code}]`);
-                                            if (p.resource) parts.push(`on ${p.resource}`);
+                                            if (p.resource) parts.push(resultInChinese ? `资源：${p.resource}` : `on ${p.resource}`);
                                             if (p.action) parts.push(`(${p.action})`);
                                             return `- ${parts.join(' ')}`;
                                         }).join('\n');
-                                        const resultText = isChinese
+                                        const resultText = resultInChinese
                                             ? `**找到 ${permissions.length} 个权限：**\n${permissionList}`
                                             : `**Found ${permissions.length} permission(s):**\n${permissionList}`;
                                         stepResults.push(resultText);
@@ -539,7 +529,7 @@ const PlannerExecutorPanel: React.FC = () => {
                                     .reverse()
                                     .find((step) => step.result_content || step.response_data || step.result);
                                 if (finalStep) {
-                                    resultContent = formatGenericExecutionResult(finalStep, isChinese).trim();
+                                    resultContent = formatGenericExecutionResult(finalStep, resultInChinese).trim();
                                 }
                             }
                         }

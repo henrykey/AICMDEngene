@@ -18,6 +18,7 @@ from ..services.membership_directory import DirectoryIncomplete, read_directory
 from ..services.membership_contracts import member_create_payload, membership_failure, MembershipToolFailure
 from ..core.config import settings
 from ..services.llm_client import llm_client
+from ..services.task_language import reply_language, task_text
 
 logger = logging.getLogger(__name__)
 
@@ -2508,9 +2509,9 @@ class MembershipMCPServer(BaseMCPServer):
                     status='unique', query=query, resource_id=resource['id'], matched_resource=resource,
                     reason='matched within the declared scope', match_method='deterministic'))
             if not matches:
-                return ToolResult.success(content="在本次查询范围内未找到资源。",
+                return ToolResult.success(content=task_text('no_resource'),
                     data=dict(scope, status='not_found', query=query, candidates=[]))
-            return ToolResult.error(content="找到多个匹配资源，请用编码、类型或ID明确目标。",
+            return ToolResult.error(content=task_text('many_resources'),
                 error_code='MULTIPLE_RESOURCE_MATCHES',
                 data=dict(scope, status='multiple', query=query, candidates=matches[:10],
                     failure={'kind': 'validation', 'dispatched': False}))
@@ -2757,13 +2758,13 @@ class MembershipMCPServer(BaseMCPServer):
                 expected = {key: value for key, value in payload.items() if key not in {'name', 'org_id'}}
                 if str(role.get('org_id', role.get('orgId'))) != str(org_id) or any(role.get(key) != value for key, value in expected.items()):
                     raise ValueError("已有同名角色，但所属部门、岗位或其他属性与要求不同，请确认如何处理。")
-                return ToolResult.success(content="已有完全匹配的角色或岗位，已复用。", data=role)
+                return ToolResult.success(content=task_text('reuse_role'), data=role)
             dispatched = True
             response = await self.http_client.execute(
                 command="POST /v2/roles", params={'body': payload},
                 auth_token=effective_token, tenant_id=effective_tenant,
             )
-            return ToolResult.success(content="角色或岗位创建请求已完成，实际资料仍需核验。", data=response)
+            return ToolResult.success(content=task_text('created_role'), data=response)
         except Exception as error:
             return membership_failure(error, "CREATE_ROLE_FAILED", dispatched=dispatched)
 
@@ -3255,7 +3256,7 @@ class MembershipMCPServer(BaseMCPServer):
                     expected['description'] = description
                 if org.get('active') is False or any(org.get(key) != value for key, value in expected.items()):
                     raise ValueError("已有同名组织，但类型、临时属性或描述与要求不同，请确认复用还是调整要求。")
-                return ToolResult.success(content="已有完全匹配的组织，已复用。", data=org)
+                return ToolResult.success(content=task_text('reuse_org'), data=org)
             if not force_create and any(self._org_name_similarity(name, str(org.get('name', ''))) >= 0.75 for org in same_parent):
                 raise ValueError("同一上级下有名称相近的组织，请确认复用现有组织还是新建。")
             payload = {'name': name, 'type': inferred_type, 'isTemporary': is_temporary}
@@ -3268,7 +3269,7 @@ class MembershipMCPServer(BaseMCPServer):
                 command="POST /v2/orgs", params={'body': payload},
                 auth_token=effective_token, tenant_id=effective_tenant,
             )
-            return ToolResult.success(content="组织创建请求已完成，层级及资料仍需核验。", data=response)
+            return ToolResult.success(content=task_text('created_org'), data=response)
         except Exception as error:
             return membership_failure(error, "CREATE_ORG_FAILED", dispatched=dispatched)
 
@@ -4240,14 +4241,7 @@ class MembershipMCPServer(BaseMCPServer):
             effective_token = self._execution_token(auth_token)
             effective_tenant = self._execution_tenant(tenant_id)
 
-            # Detect language from query for bilingual output
-            def _detect_language(text: Optional[str]) -> str:
-                if not text:
-                    return 'en'
-                chinese_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
-                return 'zh' if chinese_chars > len(text) * 0.3 else 'en'
-
-            is_zh = _detect_language(query)
+            is_zh = reply_language.get() == "zh"
 
             if normalized_subject_type not in {"member", "role", "org"}:
                 return ToolResult.error(
@@ -4331,7 +4325,7 @@ class MembershipMCPServer(BaseMCPServer):
                 auth_token=effective_token,
                 tenant_id=effective_tenant,
             )
-            limitations.append("Organization direct-permission API is not available in the public Membership command set.")
+            limitations.append(task_text('no_org_api'))
             org_content = f"组织 {resolved_org_id} 已解析，但组织直接权限查询功能暂不可用" if is_zh else f"Organization {resolved_org_id} was resolved, but direct organization permission lookup is unavailable."
             return ToolResult.success(
                 content=org_content,
@@ -4387,7 +4381,7 @@ class MembershipMCPServer(BaseMCPServer):
                        for item in response["role_permissions"])):
                 raise ValueError("Permission record response is incomplete or has a different member")
             return ToolResult.success(
-                content="已读取授权记录；有效权限尚未核验。Grant records read; effective authorization not evaluated.",
+                content=task_text('grant_records'),
                 data={
                     "member": member, "member_id": resolved_member_id,
                     "direct_permissions": response["direct_permissions"],
@@ -4395,10 +4389,10 @@ class MembershipMCPServer(BaseMCPServer):
                     "effective_permissions": None,
                     "effective_permissions_verified": False,
                     "limitations": [
-                        "授权记录不等于有效权限或最终允许/拒绝；grant records do not establish an allow/deny decision.",
-                        "未筛除到期成员角色分配、到期授权或停用角色；expired assignments/grants and inactive roles are not filtered.",
-                        "不包含组织主体授权；organization grants are not included.",
-                        "org_id 只筛选角色所属组织，不筛选成员直接授权；org_id filters role organization only, not direct member grants.",
+                        task_text('grant_limit'),
+                        task_text('expiry_limit'),
+                        task_text('org_limit'),
+                        task_text('filter_limit'),
                     ],
                 },
             )
@@ -4463,13 +4457,13 @@ class MembershipMCPServer(BaseMCPServer):
             if owned:
                 if any(owned[0].get(key) != value for key, value in dict(payload, active=True).items()):
                     raise ValueError("已有同编码资源，但属性与要求不同，请确认如何处理。")
-                return ToolResult.success(content="已有完全匹配的租户资源，已复用。", data=owned[0])
+                return ToolResult.success(content=task_text('reuse_resource'), data=owned[0])
             dispatched = True
             response = await self.http_client.execute(
                 command="POST /v2/resources", params={"body": payload},
                 auth_token=effective_token, tenant_id=effective_tenant,
             )
-            return ToolResult.success(content="资源创建请求已完成，实际资料仍需核验。", data=response)
+            return ToolResult.success(content=task_text('created_resource'), data=response)
         except Exception as error:
             return membership_failure(error, "CREATE_RESOURCE_FAILED", dispatched=dispatched)
 

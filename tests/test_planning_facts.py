@@ -534,10 +534,13 @@ async def test_incomplete_directory_stops_before_proposal():
     assert not result.plan and "retry" in result.question
 
 
+CHINESE_SOURCE = "请为 Acme 建立组织和人员编制。Design 部门由 May 担任 Lead，Jo 担任 Editor，两人都归属 Design 部门。"
+
+
 @pytest.mark.asyncio
 async def test_chinese_roster_only_requests_profile_fields():
     eng = engine_with(dict(publisher(), language="zh"))
-    result = await plan(eng, TaskRequest(goal=SOURCE))
+    result = await plan(eng, TaskRequest(goal=CHINESE_SOURCE))
     assert "Acme" in result.question and "编号" not in result.question
     assert result.question.count("____") == 2
     assert "|" not in result.question and "邮箱：____" in result.question
@@ -562,7 +565,7 @@ async def test_plain_reply_accounts_for_pinyin_collisions_and_manual_override():
         return dict(data=rows, meta=dict(total=len(rows)))
 
     client.execute.side_effect = directory
-    req = TaskRequest(goal=SOURCE.replace("May", "林峰").replace("Jo", "林枫"))
+    req = TaskRequest(goal=CHINESE_SOURCE.replace("May", "林峰").replace("Jo", "林枫"))
     first = await plan(eng, req)
     assert "林峰 邮箱：____ 用户名：linfeng2" in first.question
     assert "林枫 邮箱：____ 用户名：linfeng3" in first.question

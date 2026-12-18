@@ -121,6 +121,7 @@ class GoalCoverageReview(BaseModel):
 
 
 class TaskPlanResponse(BaseModel):
+    reply_language: Optional[str] = Field(None, alias="replyLanguage")
     skill_use: Optional[SkillReference] = Field(None, alias="skillUse")
     goal_review: Optional[GoalCoverageReview] = Field(None, alias="goalReview")
     auto_continue: bool = Field(False, alias="autoContinue")

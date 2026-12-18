@@ -185,6 +185,7 @@ class RepairHint(BaseModel):
 
 
 class ExecutionDetailResponse(BaseModel):
+    reply_language: Optional[str] = None
     repair_timeout_seconds: Optional[float] = None
     global_timeout: Optional[int] = None
     successor_execution_id: Optional[str] = None

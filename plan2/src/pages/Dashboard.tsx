@@ -22,7 +22,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'planner', label: 'Task Playground', icon: '🚀' },
   { id: 'designer', label: 'Designer', icon: '🎨' },
   { id: 'mcp-tools', label: 'MCP Tools', icon: '🔧' },
-  { id: 'system-commands', label: '系统命令库', icon: '🔐' },
+  { id: 'system-commands', label: 'System command library', icon: '🔐' },
   { id: 'commands', label: 'Command Sets', icon: '📂' },
   { id: 'settings', label: 'Settings', icon: '⚙️' },
   { id: 'analytics', label: 'Analytics', icon: '📊' },
@@ -149,7 +149,7 @@ const Dashboard = () => {
                   {activeNav === 'designer' && 'Design BPMN processes and forms with AI assistance'}
                   {activeNav === 'mcp-tools' && 'Browse and explore MCP tools from available servers'}
                   {activeNav === 'commands' && 'Manage and view command sets'}
-                  {activeNav === 'system-commands' && '管理系统 Membership OpenAPI 命令库'}
+                  {activeNav === 'system-commands' && 'Manage the Membership OpenAPI command library'}
                   {activeNav === 'settings' && 'Configure system settings and preferences'}
                   {activeNav === 'analytics' && 'View analytics and metrics'}
                   {activeNav === 'documentation' && 'Read documentation and guides'}

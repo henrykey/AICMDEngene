@@ -3,6 +3,8 @@ import json
 import inspect
 from unittest.mock import patch
 
+from src.services.task_language import task_language, reply_language
+
 import httpx
 import pytest
 from fastapi import HTTPException
@@ -30,7 +32,7 @@ async def test_concurrent_actors_are_forwarded_and_scope_is_reset():
     def factory(**kwargs):
         return real_client(transport=configured_transport(send), **kwargs)
     async def run(tenant):
-        with adapter.request_scope(tenant, tenant + 1, "token-" + str(tenant)):
+        with task_language(["List members", "查询成员"][tenant]), adapter.request_scope(tenant, tenant + 1, "token-" + str(tenant)):
             return json.loads(await adapter.generate_response([{"role": "user", "content": "private"}], response_format={"type": "json_object"}))
     with patch("src.services.membership_llm_client.httpx.AsyncClient", side_effect=factory):
         results = await asyncio.gather(run(0), run(1))
@@ -43,6 +45,9 @@ async def test_concurrent_actors_are_forwarded_and_scope_is_reset():
         assert body["repairOnValidationFailure"] is False
         assert body["jsonSchema"] == {"type": "object"}
         assert "private" in body["prompt"]
+        language = "en" if tenant == "0" else "zh"
+        assert f"Reply language: {language}" in body["prompt"]
+        assert reply_language.get() is None
         assert request.url.path == "/v2/documents/llm/structured-complete"
     with pytest.raises(HTTPException) as error:
         await adapter.generate_response([], response_format={"type": "json_object"})

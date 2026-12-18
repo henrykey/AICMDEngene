@@ -9,6 +9,7 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from src.services.task_language import task_text, task_language, detect_language as _detect_language
 from src.models.execution import (
     ExecutionRecord,
     ExecutionStatus,
@@ -33,93 +34,6 @@ from src.core.config import settings
 from src.mcp.registry import MCPRegistry
 
 logger = logging.getLogger(__name__)
-
-
-def _detect_language(text: str) -> str:
-    """Detect if text is primarily Chinese or English.
-
-    Returns 'zh' if Chinese characters dominate, 'en' otherwise.
-    """
-    if not text:
-        return 'en'
-    chinese_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
-    return 'zh' if chinese_chars > len(text) * 0.3 else 'en'
-
-
-class BilingualMessages:
-    """Bilingual message templates for execution-related user-facing responses."""
-
-    MESSAGES = {
-        'zh': {
-            'detail_success': '已完成 {succeeded}/{total} 个步骤',
-            'detail_failed': '{failed} 个步骤失败',
-            'detail_skipped': '{skipped} 个步骤已跳过',
-            'detail_running': '系统仍在执行中',
-            'completed_headline': '任务已完成',
-            'completed_summary': '系统已经完成这次请求，正式结果会以自然语言为主，内部步骤已放到调试详情中。',
-            'completed_debug': '如需查看具体命令、参数和原始响应，可展开调试详情。',
-            'running_headline': '任务执行中',
-            'running_summary': '系统正在按规划执行这次请求，界面会持续更新当前进度。',
-            'running_next': '等待执行完成后查看最终结果。',
-            'running_debug': '调试详情中可查看当前步骤状态和原始返回。',
-            'failed_headline': '任务未完整完成',
-            'failed_summary': '执行过程中出现异常，系统暂时没有完成这次请求。',
-            'failed_next': '可重试本次请求；如需排查原因，请展开调试详情。',
-            'failed_debug': '调试详情中保留了失败步骤、错误信息和原始响应。',
-            'updated_headline': '任务状态已更新',
-            'updated_summary': '系统已更新这次请求的执行状态。',
-            'updated_debug': '调试详情中可查看完整步骤轨迹。',
-            'repair_missing_dep_summary': '当前计划缺少中间依赖解析步骤，导致后续命令没有拿到必需参数。',
-            'repair_missing_dep_action': '请继续教系统如何从上一步结果中提取正确参数，然后重新规划执行。',
-            'repair_missing_dep_prompt': '请告诉我：应该怎样从前一步结果中取得后续命令需要的参数。例如是先从成员列表中按 username/fullName 匹配，再提取 member_id。',
-            'repair_jsonpath_summary': '当前计划引用了前一步结果，但结果提取路径或中间步骤设计不正确。',
-            'repair_jsonpath_action': '请补充更合适的中间步骤或更明确的结果提取方式。',
-            'repair_jsonpath_prompt': '请告诉我应如何从已有结果中更准确地定位目标对象或提取字段。',
-            'repair_business_action': '这是已确认的业务结果，不需要继续技术修复。',
-            'repair_unknown_summary': '执行失败，暂时无法自动修复。',
-            'repair_unknown_action': '请查看调试详情后决定是否人工提供新的求解思路。',
-        },
-        'en': {
-            'detail_success': 'Completed {succeeded}/{total} steps',
-            'detail_failed': '{failed} steps failed',
-            'detail_skipped': '{skipped} steps skipped',
-            'detail_running': 'System is still executing',
-            'completed_headline': 'Task completed',
-            'completed_summary': 'The system has completed this request. Results are returned in natural language; internal steps are in debug details.',
-            'completed_debug': 'Expand debug details to view specific commands, parameters, and raw responses.',
-            'running_headline': 'Task executing',
-            'running_summary': 'The system is executing the plan. Progress will update continuously.',
-            'running_next': 'Wait for execution to complete and view final results.',
-            'running_debug': 'Debug details show current step status and raw responses.',
-            'failed_headline': 'Task not fully completed',
-            'failed_summary': 'An exception occurred during execution. The system has not completed this request yet.',
-            'failed_next': 'You can retry this request; expand debug details to investigate.',
-            'failed_debug': 'Debug details contain failed steps, error messages, and raw responses.',
-            'updated_headline': 'Task status updated',
-            'updated_summary': 'The system has updated the execution status for this request.',
-            'updated_debug': 'Debug details show complete step trajectory.',
-            'repair_missing_dep_summary': 'The plan is missing intermediate dependency resolution steps, so subsequent commands did not receive required parameters.',
-            'repair_missing_dep_action': 'Please teach the system how to extract correct parameters from previous step results, then replan and execute.',
-            'repair_missing_dep_prompt': 'Tell me: How should I obtain parameters needed by subsequent commands from previous step results? For example, match by username/fullName from member list first, then extract member_id.',
-            'repair_jsonpath_summary': 'The plan references previous step results, but the extraction path or intermediate step design is incorrect.',
-            'repair_jsonpath_action': 'Please add more appropriate intermediate steps or a clearer extraction method.',
-            'repair_jsonpath_prompt': 'Tell me how to more accurately locate target objects or extract fields from existing results.',
-            'repair_business_action': 'This is a confirmed business outcome; no further technical repair is needed.',
-            'repair_unknown_summary': 'Execution failed; cannot auto-repair for now.',
-            'repair_unknown_action': 'View debug details and decide whether to provide new manual guidance.',
-        },
-    }
-
-    @classmethod
-    def get(cls, language: str, key: str, **kwargs) -> str:
-        """Get a message in the specified language with optional formatting."""
-        msg = cls.MESSAGES.get(language, cls.MESSAGES['en']).get(key, '')
-        if kwargs and msg:
-            try:
-                return msg.format(**kwargs)
-            except (KeyError, ValueError):
-                return msg
-        return msg
 
 
 class ExecutionEngine:
@@ -194,18 +108,19 @@ class ExecutionEngine:
             return None
         lowered = error_message.lower()
         if "could not resolve" in lowered or "failed to extract values" in lowered:
-            return BilingualMessages.get(language, 'repair_unknown_summary')
+            return task_text('repair_unknown_summary', language)
         if "missing 1 required positional argument" in lowered or "invalid parameters for tool" in lowered:
-            return BilingualMessages.get(language, 'repair_missing_dep_summary')
+            return task_text('repair_missing_dep_summary', language)
         if "timed out" in lowered:
-            return BilingualMessages.get(language, 'failed_summary')
-        return BilingualMessages.get(language, 'failed_summary')
+            return task_text('failed_summary', language)
+        return task_text('failed_summary', language)
 
     def _build_repair_hint(
         self,
         execution: ExecutionRecord,
         steps: List[StepExecution],
     ) -> Optional[RepairHint]:
+        language = _detect_language(execution.original_goal)
         if execution.task_id:
             if execution.repair_sealed:
                 return None
@@ -216,9 +131,9 @@ class ExecutionEngine:
                     return RepairHint(recoverable=False, category='review_required', summary=error.detail)
                 return None
             return RepairHint(recoverable=True, category='business_clarification',
-                summary='已完成的步骤会保留；剩余工作需要调整方案或补充资料。',
-                suggestedAction='可在对话中补充成员、部门、角色等业务资料，再确认剩余方案。',
-                coachPrompt='请说明未完成部分应使用哪个成员、部门或角色；系统会处理内部命令。')
+                summary=task_text('repair', language),
+                suggestedAction=task_text('repair_next', language),
+                coachPrompt=task_text('repair_prompt', language))
         failed_steps = [step for step in steps if step.status == StepStatus.FAILED]
         if not failed_steps:
             return None
@@ -227,41 +142,41 @@ class ExecutionEngine:
         error_text = failed_step.error_message or execution.error_message or ""
         lowered = error_text.lower()
 
-        # Detect language from error text or goal
-        language = _detect_language(execution.original_goal or error_text)
 
         if "missing 1 required positional argument" in lowered or "invalid parameters for tool" in lowered:
             return RepairHint(
                 recoverable=True,
                 category="missing_intermediate_dependency",
-                summary=BilingualMessages.get(language, 'repair_missing_dep_summary'),
-                suggestedAction=BilingualMessages.get(language, 'repair_missing_dep_action'),
-                coachPrompt=BilingualMessages.get(language, 'repair_missing_dep_prompt'),
+                summary=task_text('repair_missing_dep_summary', language),
+                suggestedAction=task_text('repair_missing_dep_action', language),
+                coachPrompt=task_text('repair_missing_dep_prompt', language),
             )
 
         if "could not resolve" in lowered or "failed to extract values" in lowered:
             return RepairHint(
                 recoverable=True,
                 category="jsonpath_or_result_extraction_failure",
-                summary=BilingualMessages.get(language, 'repair_jsonpath_summary'),
-                suggestedAction=BilingualMessages.get(language, 'repair_jsonpath_action'),
-                coachPrompt=BilingualMessages.get(language, 'repair_jsonpath_prompt'),
+                summary=task_text('repair_jsonpath_summary', language),
+                suggestedAction=task_text('repair_jsonpath_action', language),
+                coachPrompt=task_text('repair_jsonpath_prompt', language),
             )
 
         if "未找到成员" in error_text or "找到多个名为" in error_text:
             return RepairHint(
                 recoverable=False,
                 category="business_outcome_confirmed",
-                summary=error_text,
-                suggestedAction=BilingualMessages.get(language, 'repair_business_action'),
+                summary=error_text if language == 'zh' else (
+                    'No matching member was found. Check the name or create the member first.'
+                    if "未找到成员" in error_text else 'Several members share this name. Please identify the intended member.'),
+                suggestedAction=task_text('repair_business_action', language),
                 coachPrompt=None,
             )
 
         return RepairHint(
             recoverable=False,
             category="unknown_execution_failure",
-            summary=self._friendly_execution_error(error_text, language) or BilingualMessages.get(language, 'repair_unknown_summary'),
-            suggestedAction=BilingualMessages.get(language, 'repair_unknown_action'),
+            summary=self._friendly_execution_error(error_text, language) or task_text('repair_unknown_summary', language),
+            suggestedAction=task_text('repair_unknown_action', language),
             coachPrompt=None,
         )
 
@@ -283,18 +198,18 @@ class ExecutionEngine:
 
         detail_lines = []
         if total:
-            detail_lines.append(BilingualMessages.get(language, 'detail_success', succeeded=succeeded, total=total))
+            detail_lines.append(task_text('detail_success', language, succeeded=succeeded, total=total))
         if failed:
-            detail_lines.append(BilingualMessages.get(language, 'detail_failed', failed=failed))
+            detail_lines.append(task_text('detail_failed', language, failed=failed))
         if skipped:
-            detail_lines.append(BilingualMessages.get(language, 'detail_skipped', skipped=skipped))
+            detail_lines.append(task_text('detail_skipped', language, skipped=skipped))
         if running:
-            detail_lines.append(BilingualMessages.get(language, 'detail_running'))
+            detail_lines.append(task_text('detail_running', language))
 
         if execution.status == ExecutionStatus.CANCELLED:
-            return UserExecutionSummary(headline='后续操作已取消', summary='已完成的操作保留，未执行的步骤已停止。',
+            return UserExecutionSummary(headline=task_text('cancel_title', language), summary=task_text('cancel_body', language),
                 statusLabel='cancelled', detailLines=detail_lines,
-                nextAction='如需撤销已完成的业务操作，请另行明确处理范围。')
+                nextAction=task_text('cancel_next', language))
         if execution.status == ExecutionStatus.NEEDS_REVIEW:
             return UserExecutionSummary(
                 headline="执行结果需要核对" if language == 'zh' else "Execution needs reconciliation",
@@ -305,7 +220,7 @@ class ExecutionEngine:
                 and execution.verification.get('goal', {}).get('status') == 'verified'):
             requirements = execution.verification['goal'].get('requirements', [])
             if requirements and all(item.get('status') == 'query_completed' for item in requirements):
-                return UserExecutionSummary(headline='查询已完成', summary='查询已执行，请查看实际返回结果及其适用限制。',
+                return UserExecutionSummary(headline=task_text('query_title', language), summary=task_text('query_body', language),
                     statusLabel='completed', nextAction=None, detailLines=detail_lines)
             return UserExecutionSummary(
                 headline="结果已核验" if language == 'zh' else "Results verified",
@@ -318,28 +233,28 @@ class ExecutionEngine:
                 statusLabel="awaiting_verification", nextAction=None, detailLines=detail_lines)
         if execution.status == ExecutionStatus.COMPLETED:
             return UserExecutionSummary(
-                headline=BilingualMessages.get(language, 'completed_headline'),
-                summary=BilingualMessages.get(language, 'completed_summary'),
+                headline=task_text('completed_headline', language),
+                summary=task_text('completed_summary', language),
                 statusLabel="completed",
                 nextAction=None,
                 detailLines=detail_lines,
-                debugHint=BilingualMessages.get(language, 'completed_debug'),
+                debugHint=task_text('completed_debug', language),
             )
 
         if execution.status == ExecutionStatus.RUNNING:
             return UserExecutionSummary(
-                headline=BilingualMessages.get(language, 'running_headline'),
-                summary=BilingualMessages.get(language, 'running_summary'),
+                headline=task_text('running_headline', language),
+                summary=task_text('running_summary', language),
                 statusLabel="running",
-                nextAction=BilingualMessages.get(language, 'running_next'),
+                nextAction=task_text('running_next', language),
                 detailLines=detail_lines,
-                debugHint=BilingualMessages.get(language, 'running_debug'),
+                debugHint=task_text('running_debug', language),
             )
 
         if execution.status in {ExecutionStatus.FAILED, ExecutionStatus.PARTIAL_FAILED, ExecutionStatus.TIMEOUT}:
             return UserExecutionSummary(
-                headline=BilingualMessages.get(language, 'failed_headline'),
-                summary=self._friendly_execution_error(execution.error_message, language) or BilingualMessages.get(language, 'failed_summary'),
+                headline=task_text('failed_headline', language),
+                summary=self._friendly_execution_error(execution.error_message, language) or task_text('failed_summary', language),
                 statusLabel="failed",
                 nextAction=(
                     ("已达到自动重试上限。请核对已完成内容后补充信息或检查权限。" if language == 'zh' else
@@ -348,16 +263,16 @@ class ExecutionEngine:
                     ("系统保留了已完成操作，请补充所需信息或检查当前成员权限。" if language == 'zh' else
                      "Completed work is preserved. Provide missing information or check the current member's permissions.")),
                 detailLines=detail_lines,
-                debugHint=BilingualMessages.get(language, 'failed_debug'),
+                debugHint=task_text('failed_debug', language),
             )
 
         return UserExecutionSummary(
-            headline=BilingualMessages.get(language, 'updated_headline'),
-            summary=BilingualMessages.get(language, 'updated_summary'),
+            headline=task_text('updated_headline', language),
+            summary=task_text('updated_summary', language),
             statusLabel=str(execution.status),
             nextAction=None,
             detailLines=detail_lines,
-            debugHint=BilingualMessages.get(language, 'updated_debug'),
+            debugHint=task_text('updated_debug', language),
         )
 
     async def execute_plan(
@@ -413,9 +328,11 @@ class ExecutionEngine:
         await self.repository.write_audit_log(tenant_id=execution.tenant_id, category="task_execution",
             action="run_started", resource=f"execution:{execution.id}", subject=execution.created_by,
             payload={"attempt": execution.attempts + (0 if inspection else 1), "inspection": inspection})
-        asyncio.create_task(self._execute_plan_async(execution.id, execution.original_plan,
-            execution.tenant_id, auth_token, execution.created_by, execution.global_timeout,
-            run_id=run_id, inspection=inspection))
+        # asyncio copies the context into the worker, including on resume and verification.
+        with task_language(execution.original_goal):
+            asyncio.create_task(self._execute_plan_async(execution.id, execution.original_plan,
+                execution.tenant_id, auth_token, execution.created_by, execution.global_timeout,
+                run_id=run_id, inspection=inspection))
         return ExecutionResponse(execution_id=execution.id, status=ExecutionStatus.RUNNING,
             total_steps=execution.total_steps, started_at=execution.started_at)
 
@@ -1753,15 +1670,16 @@ class ExecutionEngine:
                 'status': {'$in': ['running', 'cancelling']}})
             if not task:
                 return None
-            return ExecutionDetailResponse(execution_id=execution_id, status=ExecutionStatus.QUEUED,
+            language = _detect_language(task["goal"])
+            return ExecutionDetailResponse(reply_language=language, execution_id=execution_id, status=ExecutionStatus.QUEUED,
                 global_timeout=task.get('execution_timeout'), repair_timeout_seconds=task.get('planning_timeout_seconds', MEMBERSHIP_CHAT_TIMEOUT_SECONDS),
                 total_steps=len(task.get('response', {}).get('plan', [])), completed_steps=0, failed_steps=0,
                 started_at=None, completed_at=None, error_message=None, steps=[],
                 task_id=task['_id'], task_revision=task.get('confirmed_revision'),
                 current_task_revision=task['revision'], task_state=task['status'],
                 cancel_requested=task.get('cancel_requested', False), can_continue_task=TaskLifecycle.can_continue(task),
-                original_goal=task['goal'], user_summary=UserExecutionSummary(headline='正在衔接执行记录',
-                    summary='已确认的计划已保存，尚未开始业务操作。', statusLabel='queued', detailLines=[]))
+                original_goal=task['goal'], user_summary=UserExecutionSummary(headline=task_text('queued', language),
+                    summary=task_text('queued_body', language), statusLabel='queued', detailLines=[]))
 
         steps = await self.repository.get_steps(execution_id)
 
@@ -1769,11 +1687,13 @@ class ExecutionEngine:
         if execution.task_id:
             task = await self.db['assistant_tasks'].find_one({'_id': execution.task_id,
                 'tenant_id': execution.tenant_id, 'member_id': execution.created_by})
+        language = _detect_language(execution.original_goal)
         summary = self._build_execution_user_summary(execution, steps)
         if task and task['status'] == 'cancelled':
-            summary = UserExecutionSummary(headline='后续操作已取消', summary='后续方案已停止；已完成的操作和结果保留。',
+            summary = UserExecutionSummary(headline=task_text('cancel_title', language), summary=task_text('cancel_final', language),
                 statusLabel='cancelled', detailLines=summary.detail_lines)
         return ExecutionDetailResponse(
+            reply_language=language,
             successor_execution_id=task.get('execution_id') if task and task.get('execution_id') != execution.id else None,
             task_response=TaskLifecycle.response(task).model_dump(by_alias=True) if task and task.get('response') and task.get('repair_source_execution_id') else None,
             recovery=task.get('recovery', {}) if task else {}, can_continue_task=TaskLifecycle.can_continue(task) if task else False,

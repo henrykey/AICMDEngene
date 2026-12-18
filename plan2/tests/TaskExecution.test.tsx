@@ -376,3 +376,26 @@ test('unbound plan preview retains MCP preferences without allowing execution', 
     expect(screen.getByText('Execute All', { exact: true })).toBeDisabled();
     expect(post).not.toHaveBeenCalled();
 });
+
+test.each([
+    ['en', 'username: emily', 'status: active', '用户名'],
+    ['zh', '用户名：emily', '状态：已启用', 'username:'],
+])('uses the task reply language for query rows (%s)', async (language, login, status, excluded) => {
+    jest.useFakeTimers();
+    context({ ...task, taskState: 'running', executionId: 'lookup', replyLanguage: language });
+    get.mockResolvedValue({ data: { execution_id: 'lookup', task_id: task.taskId,
+        reply_language: language, original_goal: language === 'en' ? 'Show members in 编辑部' : '查询成员',
+        status: 'completed', attempts: 1, steps: [{ status: 'success', step_number: 1,
+            command: 'GET /v2/members', response_data: { data: [{ fullName: 'Emily Carter',
+                username: 'emily', status: 'active', email: 'e@example.invalid' }] } }] } });
+    render(<PlannerExecutorPanel />);
+    await act(async () => { jest.advanceTimersByTime(2000); });
+    const setter = (useTask as jest.Mock).mock.results[0].value.setConversationHistory;
+    const text = setter.mock.calls[0][0]([])[0].content;
+    expect(text).toContain('Emily Carter');
+    expect(text).toContain(login);
+    expect(text).toContain(status);
+    expect(text).not.toContain(excluded);
+    expect(post).not.toHaveBeenCalled();
+    jest.useRealTimers();
+});

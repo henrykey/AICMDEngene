@@ -1,6 +1,7 @@
 """Expand verified, homogeneous roster facts into proposals. No tool calls."""
 import re
 
+from src.services.task_language import task_text
 from src.services.membership_contracts import member_create_payload
 
 
@@ -43,7 +44,7 @@ def canonical_rows(action, rows):
     for row in rows:
         key = tuple(row) if action in ('任职', '附加归属') else row[0]
         if key in records and records[key] != row:
-            raise MissingBatchInput(f'请确认“{row[0]}”的{action}，存在不同的资料。')
+            raise MissingBatchInput(task_text('conflict', name=row[0], action=action))
         records[key] = row
     if action != '组织设置':
         return list(records.values())
@@ -51,7 +52,7 @@ def canonical_rows(action, rows):
     while records:
         roots = [name for name, row in records.items() if row[1] not in records]
         if not roots:
-            raise MissingBatchInput('组织的上下级关系存在循环，请确认。')
+            raise MissingBatchInput(task_text('cycle'))
         ordered.extend(records.pop(name) for name in roots)
     return ordered
 
@@ -159,7 +160,7 @@ def batch_commands(batch, check_existing=False):
     return names
 
 
-def missing_roster_inputs(intent_batches):
+def missing_roster_inputs(intent_batches, language='zh'):
     """Collect missing inputs before building a partial proposal."""
     missing = []
     checklist = []
@@ -174,18 +175,18 @@ def missing_roster_inputs(intent_batches):
         for row in batch['rows']:
             name, target = row[:2]
             if operation == MEMBER and (not target or not row[2]):
-                missing.append('新成员的用户名和邮箱（按姓名对应）')
-                blanks = [label + ' ____' for label, value in zip(('用户名', '邮箱'), row[1:]) if not value]
+                missing.append('each new member’s username and email' if language == 'en' else '新成员的用户名和邮箱（按姓名对应）')
+                blanks = [label + ' ____' for label, value in zip((('Username', 'Email') if language == 'en' else ('用户名', '邮箱')), row[1:]) if not value]
                 checklist.append(f'- {name}　' + '　'.join(blanks))
             if operation in (ORG, POSITION, AFFILIATE):
                 if not target:
-                    missing.append(f'“{name}”的所属组织')
+                    missing.append(f'the parent unit for {name}' if language == 'en' else f'“{name}”的所属组织')
                 elif not target.isdecimal() and target not in orgs:
-                    missing.append(f'“{target}”对应的唯一组织编号')
+                    missing.append(f'the unique organization ID for {target}' if language == 'en' else f'“{target}”对应的唯一组织编号')
             if operation == ORG:
                 orgs.add(name)
     if missing:
-        summary = '请补充' + '、'.join(dict.fromkeys(missing)) + '。'
+        summary = 'Please provide ' + ', '.join(dict.fromkeys(missing)) + '.' if language == 'en' else '请补充' + '、'.join(dict.fromkeys(missing)) + '。'
         return '\n'.join([summary, *checklist])
 
 
@@ -229,7 +230,7 @@ def split_roster_reply(question, text):
         owner = re.fullmatch(r'(.+?)(?:属于|归属|设在)([^，,、：:]+)', line)
         if owner and f'“{owner[1]}”的所属组织' in question:
             if owner[1] in owners:
-                raise MissingBatchInput('同一岗位指定了多个所属组织，请确认。')
+                raise MissingBatchInput(task_text('post_multiple'))
             owners[owner[1]] = owner[2]
         else:
             changes.append(line)
@@ -237,7 +238,7 @@ def split_roster_reply(question, text):
         return None, text
     parsed = parse_roster_reply(question, '。'.join(values)) if values else ({}, {})
     if not parsed:
-        raise MissingBatchInput('资料重复或无法对应，请核对后补充。')
+        raise MissingBatchInput(task_text('unmatched'))
     return (*parsed, owners), '。'.join(changes)
 
 
@@ -254,12 +255,12 @@ def fill_roster_reply(intents, question, reply):
         return sorted(summary.removeprefix('请补充').removesuffix('。').split('、')), sorted(rows) if '\n' in question else []
 
     if not current or fields(question) != fields(current):
-        raise MissingBatchInput('名单或待补充的资料已变化，请重新确认。')
+        raise MissingBatchInput(task_text('changed'))
     orgs, members = reply[:2]
     if aliases:
         normalized = {aliases.get(name, name): number for name, number in orgs.items()}
         if len(normalized) != len(orgs):
-            raise MissingBatchInput('同一上级机构收到多个编号，请确认。')
+            raise MissingBatchInput(task_text('multiple_parents'))
         orgs = normalized
     owners = reply[2] if len(reply) > 2 else {}
     used_owners = set()
@@ -273,19 +274,19 @@ def fill_roster_reply(intents, question, reply):
             name, target = row[:2]
             if batch['action'] == '岗位设置' and not target and name in owners:
                 if name in used_owners:
-                    raise MissingBatchInput('存在同名岗位，请确认归属。')
+                    raise MissingBatchInput(task_text('same_post'))
                 used_owners.add(name)
                 changes.append((row, [orgs.get(owners[name], owners[name]), row[2]]))
             elif batch['action'] == '成员建档' and name in members:
                 if name in used_members or any(old and old != new for old, new in zip(row[1:], members[name])):
-                    raise MissingBatchInput('成员身份有冲突，请核对姓名、用户名和邮箱。')
+                    raise MissingBatchInput(task_text('identity_conflict'))
                 used_members.add(name)
                 changes.append((row, members[name]))
             elif ACTIONS[batch['action']] in (ORG, POSITION, AFFILIATE) and target in orgs:
                 used_orgs.add(target)
                 changes.append((row, [orgs[target], *row[2:]]))
     if used_owners != owners.keys() or used_orgs != orgs.keys() or used_members != members.keys():
-        raise MissingBatchInput('答复含有无法对应的组织或成员，请核对。')
+        raise MissingBatchInput(task_text('unmatched_reply'))
     for row, values in changes:
         row[1:] = values
 
@@ -363,7 +364,7 @@ class RosterPlan:
             target = self.objects.get((kind, name))
             if not target:
                 domain = {ORG: '组织', POSITION: '岗位', MEMBER: '成员'}[kind]
-                raise MissingBatchInput(f'请明确{domain}“{name}”的身份，当前方案无法唯一定位。')
+                raise MissingBatchInput(f'Please identify “{name}” uniquely.' if self.english else f'请明确{domain}“{name}”的身份，当前方案无法唯一定位。')
             owner, ref = target
             if owner != intent['id'] and owner not in predecessors:
                 raise ValueError('Missing batch dependency')
@@ -432,7 +433,7 @@ class RosterPlan:
             elif write == MEMBER:
                 email = row[2]
                 if not target or not email:
-                    raise MissingBatchInput('请补充新成员的用户名和邮箱，并注明各自对应的姓名。')
+                    raise MissingBatchInput(task_text('identity_missing', 'en' if self.english else 'zh'))
                 member_create_payload(target, email, full_name=name)
                 for field, value in [('username' if en else '用户名', target), ('email' if en else '邮箱', email)]:
                     identity = (field, value.casefold())

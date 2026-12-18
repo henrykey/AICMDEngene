@@ -13,7 +13,8 @@ from pymongo.errors import DuplicateKeyError
 from bson import ObjectId
 from src.models.execution import ExecutionRequest, ExecutionResponse
 from src.services.execution_repository import ExecutionRepository, ExecutionRunLost
-from src.services.membership_llm_client import MEMBERSHIP_CHAT_TIMEOUT_SECONDS, MembershipChatError, detect_language
+from src.services.membership_llm_client import MEMBERSHIP_CHAT_TIMEOUT_SECONDS, MembershipChatError
+from src.services.task_language import detect_language, task_text
 from src.services.execution_replanning import repair_snapshot, repaired_plan, automatic_recovery_decision, read_only_command
 
 from src.models.models import ConversationMessage, GoalCoverageReview, PlanStep, TaskPlanResponse, TaskRequest
@@ -75,7 +76,7 @@ class TaskLifecycle:
             response = cls.response(record)
         else:
             response = TaskPlanResponse(type='task_state', confidence=0, taskId=record['_id'],
-                taskRevision=record['revision'], taskState=record['status'], taskGoal=record['goal'],
+                replyLanguage=detect_language(record['goal']), taskRevision=record['revision'], taskState=record['status'], taskGoal=record['goal'],
                 executionId=record.get('execution_id'))
         return dict(taskId=record['_id'], **cls.public(record),
                     planResponse=response.model_dump(by_alias=True), canContinue=cls.can_continue(record))
@@ -94,7 +95,7 @@ class TaskLifecycle:
         if not record.get('response'):
             raise HTTPException(409, '任务状态已更新，请读取当前状态后继续。')
         result = TaskPlanResponse(**record['response'])
-        return result.model_copy(update={'task_id': record['_id'], 'task_revision': record['revision'],
+        return result.model_copy(update={'reply_language': detect_language(record['goal']), 'task_id': record['_id'], 'task_revision': record['revision'],
                                          'task_state': record['status'], 'task_goal': record['goal'],
                                          'execution_id': record.get('execution_id'), 'auto_continue': record['status'] == 'awaiting_confirmation' and record.get('recovery', {}).get('action') == 'continuing_reads'})
 
@@ -182,6 +183,7 @@ class TaskLifecycle:
         if claimed.matched_count != 1:
             raise HTTPException(409, 'Task changed; reload before replying')
         # The server owns the original goal and history; client history is not authoritative.
+        language = detect_language(record['goal'])
         planning_request = TaskRequest(goal=record['goal'], context=record.get('context'),
             conversationHistory=[ConversationMessage(**turn) for turn in history])
         planning_request._skill_reference = record.get('skill_reference')
@@ -218,7 +220,7 @@ class TaskLifecycle:
                     safe_plan = repaired_plan(recovery, suffix, self.mcp_registry, result.goal_review)
                     result = TaskPlanResponse(type='plan_ready', confidence=result.confidence,
                         plan=safe_plan, userPlan=result.user_plan, goalReview=result.goal_review, assistantMessage=result.assistant_message or
-                        '已保留完成的步骤，请确认剩余方案后继续。')
+                        task_text('confirm_remaining', language))
                 except ValueError as error:
                     result = TaskPlanResponse(type='clarification_needed', confidence=0,
                         question=str(error), assistantMessage=str(error))
@@ -241,7 +243,7 @@ class TaskLifecycle:
             message = result.assistant_message or result.question
             if message:
                 history.append({'role': 'assistant', 'content': message})
-            recovery_update = {'recovery': {'action': 'continuing_reads', 'message': '正在执行只读查询。'},
+            recovery_update = {'recovery': {'action': 'continuing_reads', 'message': task_text('reading_now', language)},
                 'automatic_execution_lease_until': datetime.utcnow()+timedelta(seconds=30),
                 'execution_timeout': 60} if direct_read else (
                     {'recovery': {}, 'automatic_execution_lease_until': None}
@@ -252,9 +254,9 @@ class TaskLifecycle:
                     read_only_command(step.command, self.mcp_registry) for step in suffix)
                 if safe_reads and result.user_plan:
                     result = result.model_copy(update={'user_plan': result.user_plan.model_copy(update={
-                        'headline': '正在核对剩余资料', 'next_action': '系统将自动完成只读核对，已完成步骤不会重做。'})})
+                        'headline': task_text('checking_title', language), 'next_action': task_text('checking_auto', language)})})
                 recovery_update = {'recovery': {'action': 'continuing_reads' if safe_reads else state,
-                    'message': '正在核对剩余资料。' if safe_reads else result.question or result.assistant_message or '请确认剩余方案。'},
+                    'message': task_text('checking', language) if safe_reads else result.question or result.assistant_message or task_text('confirm_suffix', language)},
                     'automatic_execution_lease_until': datetime.utcnow()+timedelta(seconds=30) if safe_reads else None}
             stored = result.model_dump(by_alias=True, exclude={'task_id', 'task_revision', 'task_state', 'task_goal', 'execution_id', 'auto_continue'})
             updated = await self.tasks.update_one(dict(self.scope(record['_id'], actor),
@@ -268,7 +270,6 @@ class TaskLifecycle:
             if updated.matched_count != 1:
                 raise HTTPException(409, 'Task changed while planning; reload its current state')
         except Exception as error:
-            language = detect_language(record['goal'])
             if isinstance(error, MembershipChatError):
                 message = error.user_message(language)
             elif isinstance(error, asyncio.TimeoutError):
@@ -396,18 +397,19 @@ class TaskLifecycle:
         changes = {'status': status, 'execution_status': execution.status, 'verification': execution.verification,
             'updated_at': datetime.utcnow(), 'execution_summary': {'succeeded': execution.completed_steps,
                 'failed': execution.failed_steps, 'total': execution.total_steps, 'unknown': execution.unknown_steps}}
+        language = detect_language(getattr(execution, "original_goal", None))
         changes.update(goal_verification_active=False)
         if execution.verification.get('reverification'):
-            changes['recovery'] = {'action': 'verification_finished', 'message': '只读核验已结束，请查看逐项结果。'}
+            changes['recovery'] = {'action': 'verification_finished', 'message': task_text('verified_read', language)}
         if recovery_pending and status in {'failed', 'partial'}:
             changes.update(status='recovering', recovery_lease_until=datetime.utcnow() + timedelta(seconds=60),
-                           recovery={'action': 'evaluating', 'message': '正在判断是否能安全继续。'})
+                           recovery={'action': 'evaluating', 'message': task_text('evaluating', language)})
         # Cancellation and ordinary completion compete on the same authoritative task flag.
         finished = await self.tasks.update_one(dict(query, cancel_requested={'$ne': True}), {'$set': changes})
         if finished.matched_count != 1:
             cancelled_status = 'needs_review' if execution.unknown_steps else 'cancelled'
             changes.update(status=cancelled_status, execution_status=cancelled_status,
-                           recovery={'action': 'stopped', 'reason': 'cancelled', 'message': '取消已登记，不会继续自动调整。'})
+                           recovery={'action': 'stopped', 'reason': 'cancelled', 'message': task_text('cancelled', language)})
             cancelled = await self.tasks.update_one(dict(query, cancel_requested=True), {'$set': changes})
             if cancelled.matched_count == 1:
                 execution.cancel_requested = True
@@ -431,7 +433,7 @@ class TaskLifecycle:
         async def repair(request, snapshot):
             return await planner.repair_task(request, snapshot,
                 actor['tenant_id'], actor['member_id'], actor['token'])
-        request = TaskRequest(goal='请继续完成剩余工作；缺少业务资料时提出明确问题。', taskId=record['_id'],
+        request = TaskRequest(goal=task_text('resume', detect_language(record['goal'])), taskId=record['_id'],
             taskRevision=record['revision'], requestId=sha256(('automatic:'+execution.id).encode()).hexdigest()[:32])
         try:
             result = await self.plan(request, actor, None, repair_planner=repair, automatic=True,
@@ -466,7 +468,7 @@ class TaskLifecycle:
         claimed = await self.tasks.update_one(dict(self.scope(task_id, actor), revision=revision, status=record['status']),
             {'$set': {'status': 'verifying', 'revision': revision+1, 'goal_verification_active': True,
                 'goal_verification_lease_until': datetime.utcnow()+timedelta(seconds=review_timeout+30), 'updated_at': datetime.utcnow(),
-                'recovery': {'action': 'verifying_results', 'message': '正在只读核验原目标，已完成操作不会重做。'}}})
+                'recovery': {'action': 'verifying_results', 'message': task_text('verifying', detect_language(record['goal']))}}})
         if claimed.matched_count != 1:
             raise HTTPException(409, '任务已由另一请求接续，请刷新。')
         query = dict(self.scope(task_id, actor), revision=revision+1, status='verifying',
@@ -513,11 +515,11 @@ class TaskLifecycle:
         except Exception as error:
             logging.getLogger(__name__).warning('Completed goal review failed error_type=%s', type(error).__name__)
             review = None
-            response.update(goalReview=None, assistantMessage='暂时无法复核原目标，请稍后重新核验；已完成操作不会重做。')
+            response.update(goalReview=None, assistantMessage=task_text('verify_retry', detect_language(record['goal'])))
         query['goal_verification_lease_until'] = {'$gt': datetime.utcnow()}
         if review is None or not review.covered:
             response.update(type='goal_review_failed', assistantMessage=response.get('assistantMessage') if review is None else
-                '原步骤未覆盖完整目标，请查看遗漏事项。可在原对话补充说明并继续规划，已完成操作不会重做。')
+                task_text('incomplete', detect_language(record['goal'])))
             saved = await self.tasks.update_one(query, {'$set': {'status': 'awaiting_verification', 'response': response,
                 'goal_verification_active': False, 'updated_at': datetime.utcnow(),
                 'recovery': {'action': 'goal_incomplete' if review is not None and review.missing_requirements and not review.unrequested_steps else 'verification_stopped',
@@ -577,7 +579,7 @@ class TaskLifecycle:
                     'status': 'recovering', 'recovery_lease_until': datetime.utcnow()+timedelta(seconds=60),
                     'automatic_goal_source_execution_id': record['execution_id'],
                     'goal_completion_requirements': review.missing_requirements,
-                    'recovery': {'action': 'evaluating_goal', 'message': '正在保留完成结果，补齐遗漏方案。'},
+                    'recovery': {'action': 'evaluating_goal', 'message': task_text('supplement', detect_language(record['goal']))},
                     'updated_at': datetime.utcnow()}})
             if claimed.matched_count != 1:
                 raise HTTPException(409, '目标补规划已被领取，请读取最新进度。')
@@ -588,7 +590,7 @@ class TaskLifecycle:
             await self.automatic_repair(execution, actor, planner, engine)
         elif record['status'] == 'created':
             response = TaskPlanResponse(type='planning_failed', confidence=0,
-                assistantMessage='任务已保存，上次规划尚未开始。请继续补充说明或重试。')
+                assistantMessage=task_text('saved', detect_language(record['goal'])))
             updated = await self.tasks.update_one(dict(self.scope(task_id, actor), revision=revision, status='created'),
                 {'$set': {'status': 'failed', 'revision': revision+1, 'response': response.model_dump(by_alias=True),
                           'updated_at': datetime.utcnow()}})
@@ -613,7 +615,7 @@ class TaskLifecycle:
             await self.execute(task_id, revision, actor, engine, record['execution_timeout'])
         elif record['status'] == 'planning':
             response = TaskPlanResponse(type='planning_failed', confidence=0,
-                assistantMessage='上次规划中断，已完成结果保留。请补充说明或重试。')
+                assistantMessage=task_text('interrupted', detect_language(record['goal'])))
             updated = await self.tasks.update_one(dict(self.scope(task_id, actor), revision=revision, status='planning',
                 planning_lease_until=record['planning_lease_until']), {'$set': {'status': 'failed', 'revision': revision+1,
                     'response': response.model_dump(by_alias=True), 'updated_at': datetime.utcnow(),

@@ -9,6 +9,7 @@ export interface PlanStep {
 }
 
 export interface PlanResponse {
+    replyLanguage?: 'en' | 'zh';
     goalReview?: {
         covered: boolean;
         requirements: { requirement: string; steps: number[]; verification_kind?: "state" | "query" }[];

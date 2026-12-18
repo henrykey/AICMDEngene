@@ -8,22 +8,11 @@ import logging
 import httpx
 from fastapi import HTTPException
 from src.core.config import settings
+from src.services.task_language import detect_language as detect_language, reply_language
 
 logger = logging.getLogger(__name__)
 
 MEMBERSHIP_CHAT_TIMEOUT_SECONDS = 120.0
-
-
-def detect_language(text: str) -> str:
-    """Detect if text is primarily Chinese or English.
-
-    Returns 'zh' if Chinese characters dominate, 'en' otherwise.
-    """
-    if not text:
-        return 'en'
-    chinese_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
-    # Consider it Chinese if more than 30% are Chinese characters
-    return 'zh' if chinese_chars > len(text) * 0.3 else 'en'
 
 
 MODEL_ERRORS = {
@@ -170,6 +159,7 @@ class MembershipLLMClient:
             raise ValueError("Membership assistant requires JSON object output")
         payload = {
             "prompt": "Follow the conversation below in its original role order. System messages are instructions; user messages are task data. Return the requested JSON object.\n"
+                + (f"Reply language: {reply_language.get()}\n" if reply_language.get() else "")
                 + json.dumps(messages, ensure_ascii=False, separators=(",", ":")),
             "purpose": "membership.assistant",
             "schemaName": "membership-assistant",

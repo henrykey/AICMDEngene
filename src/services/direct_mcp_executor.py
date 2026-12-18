@@ -3,6 +3,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.services.task_language import task_text, task_language
 from src.models.models import RetrievalDiagnostics, TaskPlanResponse, UserPlanSummary
 from src.mcp.registry import MCPRegistry
 from src.services.command_retriever import CommandRetriever
@@ -221,7 +222,7 @@ class DirectMCPExecutor:
         preferred_mcp_servers: Optional[List[str]] = None,
         requested_mode: str = "mcp",
     ) -> Optional[TaskPlanResponse]:
-        with llm_client.request_scope(tenant_id, user_id, auth_token):
+        with task_language(goal), llm_client.request_scope(tenant_id, user_id, auth_token):
             return await self._scoped_try_execute(goal, tenant_id, auth_token, user_id, candidate_limit, preferred_mcp_servers, requested_mode)
 
     async def _scoped_try_execute(
@@ -300,11 +301,11 @@ class DirectMCPExecutor:
                 retrieval_diagnostics=RetrievalDiagnostics(**diagnostics_data),
                 assistant_message=assistant_message,
                 user_plan=UserPlanSummary(
-                    headline="需要你补充一点信息",
+                    headline=task_text('need_information'),
                     summary=assistant_message,
                     steps=[],
-                    nextAction="补充参数后我会继续直接执行。",
-                    debugHint="调试详情中会保留工具选择和参数提取信息。",
+                    nextAction=task_text('continue_read'),
+                    debugHint=task_text('read_debug'),
                 ),
             )
 
@@ -316,10 +317,10 @@ class DirectMCPExecutor:
             confidence=confidence,
             resolved_mode="mcp",
             retrieval_diagnostics=RetrievalDiagnostics(**diagnostics_data),
-            plan=[{"step": 1, "command": command_name, "description": "执行只读查询",
+            plan=[{"step": 1, "command": command_name, "description": task_text('run_read'),
                    "params": {key: value for key, value in params.items() if key not in {"auth_token", "tenant_id"}}}],
             goalReview={"covered": True, "requirements": [
                 {"requirement": goal, "verification_kind": "query", "steps": [1]}]},
-            assistantMessage="正在执行只读查询，稍后可查看结果。",
-            userPlan=UserPlanSummary(headline="正在查询", summary="已保存只读查询方案。", steps=[]),
+            assistantMessage=task_text('reading'),
+            userPlan=UserPlanSummary(headline=task_text('reading_title'), summary=task_text('reading_saved'), steps=[]),
         )
